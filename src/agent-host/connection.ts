@@ -23,6 +23,11 @@ import type {
   TokenTotals,
   UserContent,
 } from '@shared/thread'
+import type { AgentId } from '@shared/agents'
+import type { SessionOrigin } from '@shared/approval'
+import type { AgyAskRule } from './acp/agy-auto-policy'
+import type { ApprovalFacts } from './approval/facts'
+import type { AdapterCandidate } from './approval/rules'
 import type { Shell } from './command-safety'
 import type { AgySuggestMode } from './next-message'
 import type { MarkerSuggestStatus } from './next-message-marker'
@@ -51,6 +56,23 @@ export interface PermissionRequest {
    * the user answers it or the session closes.
    */
   nonBlocking?: true
+  /** Immutable approval facts captured at protocol decode time (required for managed harnesses). */
+  facts?: ApprovalFacts
+  /** Adapter pre-allow / session-grant candidate routed through ApprovalEngine instead of bypassing. */
+  adapterCandidate?: AdapterCandidate
+  /** Antigravity user `permissions.ask` rules that must override L1, session grants, and Full mode. */
+  agyUserAskRules?: readonly AgyAskRule[]
+  /** Antigravity user `permissions.allow` rules evaluated strictly below L3 redlines and `ask`. */
+  agyUserAllowRules?: readonly AgyAskRule[]
+  /** Gateway/MCP tools explicitly marked auto-allow for this session. */
+  autoAllowedTools?: ReadonlySet<string>
+  /** Adapter-specific safe temp / credential context (e.g., Antigravity agentHome & appDataDir). */
+  safeTempExtra?: {
+    agentHome?: string | null
+    agyAppDataDir?: string | null
+  }
+  /** True when the upstream harness forbids offering any persistent/session always-allow option. */
+  suppressAlwaysAllow?: boolean
 }
 
 /** `note` is set only for an option that takes one, and only when the user wrote something. */
@@ -73,6 +95,17 @@ export interface SessionTarget {
   apply(output: MapperOutput): void
   /** Resolves with the user's answer; rejects with `signal.reason` once the agent withdraws it. */
   requestPermission(request: PermissionRequest, signal: AbortSignal): Promise<PermissionAnswer>
+  /** Whether this session is managed by the unified approval interceptor. */
+  isApprovalManaged?(): boolean
+  /** Whether the host has unified approval evaluation enabled (including native-harness fallback). */
+  isApprovalEnabled?(): boolean
+  /** Session identity metadata used by adapters when constructing ApprovalFacts. */
+  approvalMeta?(): {
+    agentId: AgentId
+    origin: SessionOrigin
+    rootSessionId: string
+    cwd: string | null
+  }
   /** 当前会话是否存在订阅 `session.permissionRequested` 预检钩子的插件（用于 0 开销跳过未装插件会话）。 */
   hasPermissionPlugins?(): boolean
   /**
@@ -520,6 +553,8 @@ export interface SessionOptions {
    * harnesses such as Pi that enforce tool permissions through Kettu's extension hook).
    */
   enforcePermissions?: boolean
+  /** Enable unified approval interceptor gating for ordinary managed sessions. */
+  approvalManaged?: boolean
   /**
    * Set when attaching after Kettu's own clean idle release (with no local turns, commands, or
    * subagents running) so adapters can distinguish an expected idle recycle from a crash.

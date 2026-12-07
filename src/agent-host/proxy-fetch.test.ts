@@ -218,7 +218,11 @@ describe('a fetch through the proxy', () => {
   })
 
   it('fails with the reason when the proxy cannot be reached or refuses the tunnel', async () => {
-    const dead = proxyFetch(() => ({ HTTPS_PROXY: 'http://127.0.0.1:9' }), 'darwin')
+    const unused = createServer()
+    await new Promise<void>((resolve) => unused.listen(0, '127.0.0.1', resolve))
+    const port = (unused.address() as AddressInfo).port
+    await new Promise<void>((resolve) => unused.close(() => resolve()))
+    const dead = proxyFetch(() => ({ HTTPS_PROXY: 'http://127.0.0.1:' + port }), 'darwin')
     await expect(dead('https://kettu.test/')).rejects.toThrow(/ECONNREFUSED/)
     const via = await proxy((_seen, res) => res.end())
     const refusing = proxyFetch(() => ({ HTTPS_PROXY: via.url }), 'darwin')

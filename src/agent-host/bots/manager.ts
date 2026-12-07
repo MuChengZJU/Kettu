@@ -1,3 +1,4 @@
+import { KETTU_ALLOW_FINE_SESSION_OPTION_ID } from '@shared/permission-modes'
 // Core Kettu Bot coordinator (BotManager): manages local Bot definitions, isolated main
 // conversations, plugin-provided external channels, Routines, the 6-step cross-computer
 // dispatch pipeline, offline pending queues, concurrency/daily/plan guardrails,
@@ -15,6 +16,7 @@ import type {
   SessionSummary,
 } from '@shared/agent-host'
 import { harnessOf, type AgentId } from '@shared/agents'
+import { KETTU_ALLOW_PERSIST_OPTION_ID } from '@shared/permission-modes'
 import {
   BOT_DESCRIPTION_CHARS,
   BOT_MAX_AUTHORIZED_HOSTS,
@@ -503,6 +505,7 @@ export interface BotSessionBridge {
     requestId: string,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
+    actor?: 'user' | 'bot' | 'relay',
   ): Promise<NonNullable<ToolEntry['permissionResult']>>
   /** Lists currently pending permission snapshots on a local Bot work session. */
   pendingWorkPermissions?(workSessionId: string): BotWorkPermissionSnapshot[]
@@ -1236,7 +1239,12 @@ export class BotManager {
   /** Answers given to work that gave its slot up, held until it has a slot again, by request ID. */
   private readonly heldAnswers = new Map<
     string,
-    { requestId: string; answer: BotWorkPermissionAnswer; device?: FromDevice }
+    {
+      requestId: string
+      answer: BotWorkPermissionAnswer
+      actor: 'user' | 'bot' | 'relay'
+      device?: FromDevice
+    }
   >()
   /** Bot memories outside sessions proposed, per Bot, until the user answers them. */
   private readonly memoryProposals = new WatchedMap<string, BotMemoryProposal[]>(() =>
@@ -2638,7 +2646,12 @@ export class BotManager {
       this.emitRequest(request)
       await this.emitBotChanged(this.bots.get(bot.id) ?? bot)
       try {
-        const result = await this.forwardWorkPermissionAnswer(tracked, held.answer, held.device)
+        const result = await this.forwardWorkPermissionAnswer(
+          tracked,
+          held.answer,
+          held.device,
+          held.actor,
+        )
         await this.onWorkPermissionSettled(tracked.workSessionId, held.requestId, result)
       } catch (error) {
         this.deps.log(
@@ -3729,7 +3742,11 @@ export class BotManager {
     this.workPermissions.set(key, tracked)
 
     const rounds = this.unattendedRounds.get(bot.id) ?? 0
-    if (bot.paused || rounds >= bot.limits.maxUnattendedRounds) {
+    if (
+      snapshot.permission.manualOnce === true ||
+      bot.paused ||
+      rounds >= bot.limits.maxUnattendedRounds
+    ) {
       await this.escalateTrackedPermission(tracked)
       return
     }
@@ -3821,7 +3838,7 @@ export class BotManager {
       }
     }
 
-    const result = await this.forwardWorkPermissionAnswer(tracked, params.answer)
+    const result = await this.forwardWorkPermissionAnswer(tracked, params.answer, undefined, 'bot')
     await this.onWorkPermissionSettled(params.workSessionId, params.requestId, result)
     return {
       message: `Answered request ${params.requestId} in work session ${params.workSessionId}.`,
@@ -3860,12 +3877,33 @@ export class BotManager {
     requestId: string,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
-  ): Promise<NonNullable<ToolEntry['permissionResult']>> {
+    actor: 'user' | 'bot' | 'relay' = 'user',
+  ): Promise<NonNullable<ToolEntry['permissionResult']> | null> {
     await this.load()
     const tracked = this.escalatedByRequestId.get(requestId)
     const bot = tracked ? this.bots.get(tracked.botId) : undefined
     if (!tracked || !bot || tracked.escalatedSessionId !== chatSessionId) {
       throw notFound(t('session.waiting.permission.gone'))
+    }
+    if ('optionId' in answer) {
+      if (answer.optionId === KETTU_ALLOW_FINE_SESSION_OPTION_ID && actor === 'bot')
+        throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+      const opt = tracked.snapshot.permission.options.find((o) => o.id === answer.optionId)
+      const isAllow = opt?.kind === 'allow_once' || opt?.kind === 'allow_always'
+      const allowedActors =
+        tracked.snapshot.permission.allowedActors ??
+        (tracked.snapshot.permission.manualOnce === true
+          ? (['user'] as const)
+          : (['user', 'relay', 'bot'] as const))
+      if (isAllow && !allowedActors.includes(actor)) {
+        throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+      }
+      if (tracked.snapshot.permission.manualOnce === true && opt?.kind === 'allow_always') {
+        throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+      }
+      if (answer.optionId === KETTU_ALLOW_PERSIST_OPTION_ID && actor !== 'user') {
+        throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+      }
     }
     const req = this.requests.get(tracked.botRequestId)
     if (req && isReleased(req)) {
@@ -3873,17 +3911,14 @@ export class BotManager {
       // An approval waits for a slot like any queued work; a question's answer carries on at
       // once, since only the session can say what it answered.
       if ('optionId' in answer && (bot.paused || !this.hasConcurrencySlot(bot))) {
-        const opt = tracked.snapshot.permission.options.find((o) => o.id === answer.optionId)
-        const result: NonNullable<ToolEntry['permissionResult']> = {
-          optionId: answer.optionId,
-          kind: opt?.kind ?? 'allow_once',
-          ...(answer.note ? { note: answer.note } : {}),
+        this.heldAnswers.set(req.id, {
+          requestId,
+          answer,
+          actor,
           ...(device ? { device } : {}),
-        }
-        this.heldAnswers.set(req.id, { requestId, answer, ...(device ? { device } : {}) })
-        this.deps.sessions.settleBotWorkRequestEntry?.(chatSessionId, requestId, result)
+        })
         if (req.status !== 'queued') await this.queueAgain(bot, req)
-        return result
+        return null
       }
       delete req.releasedAt
       req.status = 'waiting_user'
@@ -3892,7 +3927,7 @@ export class BotManager {
       await this.persistRequests()
       this.emitRequest(req)
     }
-    const result = await this.forwardWorkPermissionAnswer(tracked, answer, device)
+    const result = await this.forwardWorkPermissionAnswer(tracked, answer, device, actor)
     await this.onWorkPermissionSettled(tracked.workSessionId, requestId, result)
     return result
   }
@@ -4080,6 +4115,7 @@ export class BotManager {
     tracked: TrackedWorkPermission,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
+    actor: 'user' | 'bot' | 'relay' = 'bot',
   ): Promise<NonNullable<ToolEntry['permissionResult']>> {
     if (tracked.targetHostId === null) {
       if (!this.deps.sessions.respondWorkPermission) {
@@ -4090,6 +4126,7 @@ export class BotManager {
         tracked.snapshot.requestId,
         answer,
         device,
+        actor,
       )
     }
     const res = await this.callRemote({
@@ -4098,6 +4135,8 @@ export class BotManager {
       sessionId: tracked.workSessionId,
       requestId: tracked.snapshot.requestId,
       answer,
+      actor,
+      ...(device ? { device } : {}),
     })
     if (!res.ok) {
       throw new HostError('unavailable', res.message)

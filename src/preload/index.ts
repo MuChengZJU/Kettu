@@ -272,6 +272,11 @@ const api: KettuApi = {
     setAgentEnv: (agentId, variable, value) =>
       invoke('marketplace:set-agent-env', agentId, variable, value),
   },
+  approvalSecrets: {
+    list: () => invoke('approval-secrets:list'),
+    upsert: (input) => invoke('approval-secrets:upsert', input),
+    delete: (id) => invoke('approval-secrets:delete', id),
+  },
   sshVault: {
     get: () => invoke('ssh-vault:get'),
     setEnabled: (enabled) => invoke('ssh-vault:set-enabled', enabled),

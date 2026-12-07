@@ -1,3 +1,4 @@
+import type { ApprovalSecretsPush } from '@shared/approval-provider'
 import type { McpInstallEntry } from './mcp-discovery'
 // Messages between main and the hosts: over `utilityProcess` messaging in the desktop app, or the
 // IPC of `child_process.fork` when a host runs under Node.js.
@@ -8,6 +9,8 @@ import type { ArtifactImportResult } from './artifacts'
 import type { ArtifactExportFormat, ArtifactTypeInfo, ExportedFile } from './artifact-types'
 import type { SheetResults } from './artifact-sheet'
 import type { AttachmentGrant } from './attachments'
+import type { WelcomeApprovalInfo } from './approval'
+import type { PersistentApprovalGrant } from './approval'
 import type { BotRemoteAnswer, BotRemoteCall, BotRemoteEvent } from './bots'
 import type { HostBridgeAnswer, HostBridgeCall, HostBridgeEvent } from './host-dispatch'
 import type {
@@ -173,6 +176,7 @@ export type MainToHost =
     }
   // Host-local Managed SSH Servers metadata and secret pushes (secrets go to agent-host memory only).
   | { type: 'host:ssh-vault'; vault: SshVaultSnapshot }
+  | { type: 'host:approval-secrets'; secrets: ApprovalSecretsPush }
   | { type: 'host:ssh-secrets'; secrets: SshSecretsPush }
   | { type: 'mcp-install-result'; callId: number; error: string | null }
   | { type: 'mcp-backup-key-result'; callId: number; error: string | null }
@@ -309,7 +313,9 @@ export interface SettingsSnapshot {
 
 /** `plugins`: the change is the plugin service's own, the only one that may remove a plugin's items. */
 export type SettingsCall =
-  { kind: 'read' } | { kind: 'change'; patch: SettingsPatch; plugins?: true }
+  | { kind: 'read' }
+  | { kind: 'change'; patch: SettingsPatch; plugins?: true }
+  | { kind: 'append_approval_grant'; grant: PersistentApprovalGrant }
 
 /** The snapshot after the call, or why the owner refused the change, which changed nothing. */
 export type SettingsCallAnswer = { result: SettingsSnapshot } | { error: string }
@@ -762,6 +768,8 @@ export type MainToRemoteHost =
       webRoot?: string
       /** Whether devices may use the terminal; `remote-host:terminal` says when it changes. */
       terminal: boolean
+      /** Live unified approval interceptor status; `remote-host:approval` says when it changes. */
+      approval?: WelcomeApprovalInfo
       /**
        * The desktop app as a device of other hosts: the 32 bytes of its own X25519 private key, in
        * base64 and never logged, and its system as its hello names it. Absent under the daemon.
@@ -826,6 +834,7 @@ export type MainToRemoteHost =
   | { type: 'remote-host:device-socket'; requestId: number; socketPath: string | null }
   // The owner allowed devices the terminal or stopped allowing it.
   | { type: 'remote-host:terminal'; allowed: boolean }
+  | { type: 'remote-host:approval'; approval: WelcomeApprovalInfo }
   | { type: 'remote-host:locale'; locale: Locale }
   // Adds a device the parent vouches for: one that set up this host over SSH, or a computer this
   // computer was just added to; every other device hears it joined.

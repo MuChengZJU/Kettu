@@ -2,6 +2,7 @@
 // It never imports ACP types; only the mapper in src/agent-host/acp/ does.
 
 import { isAgentId, type AgentId } from './agents'
+import type { ApprovalAnswerActor } from './approval'
 import {
   normalizeBotAvatar,
   isBotCardFields,
@@ -2201,7 +2202,9 @@ export interface ToolEntry {
     | {
         optionId: string
         kind: PermissionKind
-        by?: 'routine' | 'task' | 'bot'
+        by?: 'routine' | 'task' | 'bot' | 'policy'
+        policyNote?: string
+        ruleId?: string
         device?: FromDevice
         // A plugin relayed the answer, which the user gave where `from` says
         relayed?: { plugin: string; from: string | null }
@@ -2248,6 +2251,7 @@ export type ToolContent =
   | { type: 'ref'; ref: ContentRef }
 
 export interface PendingPermission {
+  shadowHint?: import('./approval-provider').ShadowHint
   requestId: string
   options: PermissionOption[]
   // An ask's questions, answered together. `options` then holds the first question's choices and
@@ -2264,6 +2268,14 @@ export interface PendingPermission {
   risk?: 'safe' | 'risky' | 'destructive'
   /** 主进程给出的拦截原因说明（例如 Auto 模式下解释为何需要确认）。 */
   reason?: string
+  /** True when L3 hard redline matched: must be confirmed manually once by the user. */
+  manualOnce?: true
+  /** Settlement actors allowed to approve this request (propagated to escalated Bot cards). */
+  allowedActors?: readonly ApprovalAnswerActor[]
+  /** Rule identifier that triggered the prompt. */
+  ruleId?: string
+  /** Policy version active when this prompt was created. */
+  policyVersion?: number
 }
 
 export interface PermissionOption {

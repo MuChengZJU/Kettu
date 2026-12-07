@@ -1,3 +1,4 @@
+import { ApprovalSecrets } from '../main/approval-secrets'
 // `kettu run`: what main does in the desktop app, without windows. It holds the control socket,
 // the host's key and the settings, starts the hosts and stops them in order. It alone writes the
 // settings, so a change from the CLI comes through the control socket and applies at once.
@@ -418,6 +419,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     await chmod(options.controlSocket, 0o600)
     identity = await loadHostKey(options.dataPath, (message) => log.warn(message))
     settings = await SettingsStore.load(options.dataPath)
+    settings.watchPolicy(path.join(options.dataPath, 'settings.json'))
     // A container publishes a port chosen before it starts, which a random one cannot be.
     const wantedPort = options.env[DIRECT_PORT_ENV]?.trim()
     if (wantedPort) {
@@ -577,6 +579,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     changed: (contents) => hosts?.marketKeysChanged(contents),
     log: createLogger('market-keys'),
   })
+  const approvalSecrets = await ApprovalSecrets.load(options.dataPath, null, (secrets) =>
+    hosts?.pushApprovalSecrets(secrets),
+  )
   const sshSecrets = await SshSecretsStore.load({
     file: sshSecretsFile(options.dataPath),
     cipher: null,
@@ -619,6 +624,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     settings: () => settings.get(),
     marketKeys: () => marketKeys.contentsForHost(),
     sshVault: () => sshVault.snapshot(),
+    approvalSecrets: () => approvalSecrets.push(),
     sshSecrets: () => sshSecrets.pushPayload(),
     onSshAudit: (record) => void sshAudit.append(record),
     marketOAuth: (serverId, state) => void marketKeys.setOAuth(serverId, state),
@@ -773,6 +779,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     hosts: running,
     env: options.env,
     marketKeys,
+    approvalSecrets,
     sshVault,
     sshAudit,
     useOwnRelay: useOwn,
@@ -923,6 +930,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         relayToken?.stop()
         account?.stop()
         await running.stop()
+        settings.stopWatchingPolicy()
         await Promise.all([settings.flush(), marketKeys.flush(), sshAudit.flush()])
         // Held until now, so a daemon that starts meanwhile cannot run hosts beside these.
         await release(server, options.controlSocket)

@@ -302,8 +302,8 @@ describe('BotManager work waiting on the user', () => {
     const result = await h.manager.answerEscalatedWorkRequest(mainId, 'req-1', {
       optionId: 'allow-once',
     })
-    expect(result).toMatchObject({ optionId: 'allow-once', kind: 'allow_once' })
-    expect(h.settled.map((s) => s.requestId)).toEqual(['req-1'])
+    expect(result).toBeNull()
+    expect(h.settled).toHaveLength(0)
     expect(h.forwarded).toHaveLength(0)
     const queued = (await h.statusOf(bot.id, first.id))!
     expect(queued.status).toBe('queued')
@@ -320,6 +320,7 @@ describe('BotManager work waiting on the user', () => {
     await h.manager.cancelRequest(second.id)
     await vi.waitFor(() => {
       expect(h.forwarded).toEqual([{ sessionId: first.sessionId, requestId: 'req-1' }])
+      expect(h.settled.map((s) => s.requestId)).toEqual(['req-1'])
     })
     const resumed = (await h.statusOf(bot.id, first.id))!
     expect(resumed.status).toBe('running')
