@@ -4,6 +4,7 @@
 import type { KettuApi, ReportPrepareResult } from '@shared/ipc'
 import type { DiagnosticsStatus, RecordedSpan } from '@shared/remote/host-admin'
 import { reportSubmitResult, type ReportFileInfo, type ReportFileView } from '@shared/report'
+import { randomId } from '@renderer/lib/random-id'
 import { downloadFile } from './media'
 import type { AdminCall } from './themes'
 
@@ -42,7 +43,7 @@ export function webReports(admin: AdminCall, options?: WebReportOptions): KettuA
     prepare: async (request): Promise<ReportPrepareResult> => {
       const answer = await admin('host.report', { request })
       if (!answer.ok) return { ok: false, reason: answer.reason }
-      const id = crypto.randomUUID()
+      const id = randomId()
       kept.set(id, {
         bytes: Uint8Array.from(atob(answer.zip), (char) => char.charCodeAt(0)),
         files: answer.files,
