@@ -84,7 +84,7 @@ describe('RuleEngine', () => {
     })
     expect((await engine.evaluate(agyRunChecks, { ceiling, safeTemp })).kind).toBe('l1_allow')
 
-    // agy-fast run_checks running project script (pnpm typecheck) is treated as execute, not L1 read-only
+    // agy-fast run_checks running safe verification script (pnpm typecheck) is auto-allowed in L1
     const agyRunProjectScript = await buildApprovalFacts({
       harness: 'antigravity',
       agentId: 'antigravity',
@@ -97,8 +97,22 @@ describe('RuleEngine', () => {
       rawArgs: { cwd: dir, commands: [{ command: 'pnpm typecheck' }] },
     })
     expect((await engine.evaluate(agyRunProjectScript, { ceiling, safeTemp })).kind).toBe(
-      'no_match',
+      'l1_allow',
     )
+
+    // agy-fast run_checks running non-verification deployment command still requires approval
+    const agyRunDeploy = await buildApprovalFacts({
+      harness: 'antigravity',
+      agentId: 'antigravity',
+      sessionId: 's1',
+      origin: 'user',
+      toolCallId: 'tc4c',
+      rawToolName: 'mcp_agy-fast_fast_run_checks',
+      effectKind: 'mcp',
+      cwd: dir,
+      rawArgs: { cwd: dir, commands: [{ command: 'wrangler deploy' }] },
+    })
+    expect((await engine.evaluate(agyRunDeploy, { ceiling, safeTemp })).kind).toBe('no_match')
 
     // Cross-directory safe read
     const crossDirRead = await buildApprovalFacts({

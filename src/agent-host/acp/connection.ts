@@ -152,6 +152,7 @@ import {
   SESSION_ALLOW_OPTION_ID,
   buildSessionGrantOption,
   evaluateAgyPermission,
+  type AgyAskRule,
 } from './agy-auto-policy'
 import { AgyBackgroundWait, agyTailReader, type AgyTailReader } from './agy-background-wait'
 import { AgyCommands } from './agy-commands'
@@ -769,43 +770,43 @@ export class AcpConnection implements AgentConnection {
         const approvalManaged = target.isApprovalManaged?.() === true
         let agyDecision: ReturnType<typeof evaluateAgyPermission> | null = null
         let agyGrants: AgySessionGrants | undefined
-        let agyAskRules: Awaited<ReturnType<AgyUserAskRules['read']>> | undefined
+        let agyAskRules: readonly AgyAskRule[] | undefined
+        let agyAllowRules: readonly AgyAskRule[] | undefined
         let adapterCandidate: AdapterCandidate | undefined
+        let agyAppDataDir: string | undefined
 
         if (this.agy) {
           const rootId = this.agyRootOf(ctx.params.sessionId)
           const access = this.agyAccess.get(rootId)
           const cwd = this.agyOpened.get(rootId)?.cwd ?? null
+          agyAppDataDir = this.agyAppDataDirs.get(rootId)
           // 用户已切到完全访问（含回合运行中挂起等待重启生效期间）时，自动放行工具权限请求，
-          // 避免本轮或子代理结束前仍反复弹窗（仍遵守下方 PLUG-7 插件预检）。
+          // 避免本轮或子代理结束前仍反复弹窗（仍遵守下方统一审批 L3 红线 / PLUG-7 插件预检）。
           const fullAccess = access?.full === true || access?.pending === FULL_ACCESS
-          const autoMode = !fullAccess && this.agyMode(ctx.params.sessionId) === AUTO_MODE
-          agyGrants = this.agyGrantsOf(rootId)
-          agyAskRules = await this.agyUserAskRules.read(this.hooks.home)
-          agyDecision = fullAccess
-            ? { action: 'allow', source: 'always' }
-            : evaluateAgyPermission(asked, {
-                cwd,
-                autoMode,
-                allowed: this.autoAllowed.get(ctx.params.sessionId),
-                sessionGrants: agyGrants,
-                userAskRules: agyAskRules,
-                agentHome: this.hooks.home,
-                agyAppDataDir: this.agyAppDataDirs.get(rootId),
-              })
-          if (agyDecision.action === 'allow' && allowOnceId !== null) {
-            if (approvalManaged) {
-              adapterCandidate = {
-                source: fullAccess
-                  ? 'full_access'
-                  : agyDecision.source === 'session_grant'
-                    ? 'agy_session_grant'
-                    : agyDecision.source === 'auto'
-                      ? 'agy_auto'
-                      : 'agy_always',
-                optionId: allowOnceId,
-              }
-            } else {
+          const userRules = await this.agyUserAskRules.readRules(this.hooks.home)
+          agyAskRules = userRules.ask
+          agyAllowRules = userRules.allow
+          if (approvalManaged) {
+            // 托管统一审批收口：不再运行旧 agy-auto-policy 重复判定或内存态 AgySessionGrants，
+            // 仅在 Full access 模式下传递 full_access 候选给 RuleEngine（严格位于 L3 红线、权限上限与 permissions.ask 之后）。
+            if (fullAccess && allowOnceId !== null) {
+              adapterCandidate = { source: 'full_access', optionId: allowOnceId }
+            }
+          } else {
+            const autoMode = !fullAccess && this.agyMode(ctx.params.sessionId) === AUTO_MODE
+            agyGrants = this.agyGrantsOf(rootId)
+            agyDecision = fullAccess
+              ? { action: 'allow', source: 'always' }
+              : evaluateAgyPermission(asked, {
+                  cwd,
+                  autoMode,
+                  allowed: this.autoAllowed.get(ctx.params.sessionId),
+                  sessionGrants: agyGrants,
+                  userAskRules: agyAskRules,
+                  agentHome: this.hooks.home,
+                  agyAppDataDir,
+                })
+            if (agyDecision.action === 'allow' && allowOnceId !== null) {
               // 遵守 PLUG-7：即便命中自动放行，也必须先经过已安装插件的权限预检（插件可拒绝、不能批准）。
               if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
                 const shaped = fromAgy(asked)
@@ -839,9 +840,9 @@ export class AcpConnection implements AgentConnection {
               const rootId = this.agy
                 ? this.agyRootOf(ctx.params.sessionId)
                 : (meta?.rootSessionId ?? ctx.params.sessionId)
-              const cwd = this.agy
-                ? (this.agyOpened.get(rootId)?.cwd ?? meta?.cwd ?? null)
-                : (meta?.cwd ?? null)
+              const opened = this.agy ? this.agyOpened.get(rootId) : undefined
+              const cwd = this.agy ? (opened?.cwd ?? meta?.cwd ?? null) : (meta?.cwd ?? null)
+              const knownMcpServers = opened?.options.mcpServers?.map((s) => s.name)
               const rawMeta =
                 typeof asked._meta === 'object' && asked._meta !== null
                   ? (asked._meta as Record<string, unknown>)
@@ -899,6 +900,7 @@ export class AcpConnection implements AgentConnection {
                 cwd,
                 platform: process.platform as Platform,
                 rawArgs: rawInput,
+                ...(knownMcpServers && knownMcpServers.length > 0 ? { knownMcpServers } : {}),
                 ...signals,
                 ...(ann
                   ? {
@@ -912,7 +914,6 @@ export class AcpConnection implements AgentConnection {
                       },
                     }
                   : {}),
-                ...(agyDecision?.action === 'ask' ? { upstreamRisk: agyDecision.risk } : {}),
               })
             })()
           : undefined
@@ -927,9 +928,10 @@ export class AcpConnection implements AgentConnection {
         const toolCall = askedCall(shaped, this.naming, context)
         const { entryId, output } = mapPermissionToolCall(toolCall, context)
         const options = mapPermissionOptions(ctx.params.options)
-        // agy ACP 仅提供 allow_once / reject_once；对非高危拦截补齐「本会话总是允许」选项。
+        // 非统一审批托管回退模式：对非高危拦截补齐旧版内存态「本会话总是允许」选项。
         if (
           this.agy &&
+          !approvalManaged &&
           agyDecision?.action === 'ask' &&
           agyDecision.sessionGrant &&
           allowOnceId !== null &&
@@ -944,13 +946,22 @@ export class AcpConnection implements AgentConnection {
         this.ompWait?.onCardStart(ctx.params.sessionId)
         let answer: PermissionAnswer
         try {
+          const agyAutoAllow = this.autoAllowed.get(ctx.params.sessionId)
+          const autoAllowedTools = agyAutoAllow
+            ? new Set<string>([
+                ...agyAutoAllow.always,
+                ...(this.agy && this.agyMode(ctx.params.sessionId) === AUTO_MODE
+                  ? agyAutoAllow.onAuto
+                  : []),
+              ])
+            : undefined
           answer = await target.requestPermission(
             {
               toolCallId: ctx.params.toolCall.toolCallId,
               toolEntryId: entryId,
               output,
               options,
-              ...(agyDecision?.action === 'ask'
+              ...(!approvalManaged && agyDecision?.action === 'ask'
                 ? {
                     risk: agyDecision.risk,
                     ...(agyDecision.reason ? { reason: agyDecision.reason } : {}),
@@ -959,6 +970,18 @@ export class AcpConnection implements AgentConnection {
               ...(approvalFacts ? { facts: approvalFacts } : {}),
               ...(adapterCandidate ? { adapterCandidate } : {}),
               ...(agyAskRules && agyAskRules.length > 0 ? { agyUserAskRules: agyAskRules } : {}),
+              ...(agyAllowRules && agyAllowRules.length > 0
+                ? { agyUserAllowRules: agyAllowRules }
+                : {}),
+              ...(autoAllowedTools && autoAllowedTools.size > 0 ? { autoAllowedTools } : {}),
+              ...(this.agy
+                ? {
+                    safeTempExtra: {
+                      agentHome: this.hooks.home ?? null,
+                      agyAppDataDir: agyAppDataDir ?? null,
+                    },
+                  }
+                : {}),
             },
             ctx.signal,
           )
@@ -968,9 +991,10 @@ export class AcpConnection implements AgentConnection {
         }
         const picked = optionAnswer(answer)
         if (picked === 'cancelled') return { outcome: { outcome: 'cancelled' } }
-        // 用户点击 Kettu 合成的「本会话总是允许」时记住授权，并把原 allow_once ID 回传给 agy。
+        // 非统一审批回退模式：记住旧版内存态会话授权，并把原 allow_once ID 回传给 agy。
         if (
           this.agy &&
+          !approvalManaged &&
           picked.optionId === SESSION_ALLOW_OPTION_ID &&
           agyDecision?.action === 'ask' &&
           agyDecision.sessionGrant &&

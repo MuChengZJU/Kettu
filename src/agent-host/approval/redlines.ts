@@ -15,6 +15,7 @@ import {
 import { SERVICE_NAME } from '../service-name'
 import {
   buildCanonicalPathFact,
+  normalizeEnvPrefixedStep,
   type ApprovalFacts,
   type CanonicalPathFact,
   type ExtractedCommandFact,
@@ -304,7 +305,17 @@ async function checkCommandSteps(
     }
   }
 
-  for (const step of steps) {
+  for (const rawStep of steps) {
+    if (rawStep.length === 0) continue
+    const normalized = normalizeEnvPrefixedStep(rawStep)
+    if (normalized.dangerousEnv !== null) {
+      return {
+        code: 'INCOMPLETE_OR_OPAQUE_EXECUTION',
+        target: rawStep.join(' ').slice(0, 120),
+        detail: `Dangerous environment override (${normalized.dangerousEnv})`,
+      }
+    }
+    const step = normalized.step
     if (step.length === 0) continue
     const head = commandBase(step[0]!)
     const args = step.slice(1)
@@ -413,11 +424,18 @@ function looksLikePath(arg: string): boolean {
 }
 
 function checkGitStep(args: readonly string[]): RedlineVerdict | null {
-  // Skip global flags like `-C <dir>` or `-c k=v`.
+  // Skip global flags like `-C <dir>`, `-c k=v`, `-c=k=v`, `--git-dir <dir>`, `--work-tree <dir>`.
   let idx = 0
   while (idx < args.length && args[idx]!.startsWith('-')) {
     const flag = args[idx]!
-    if (flag === '-C' || flag === '-c' || flag === '--git-dir' || flag === '--work-tree') {
+    if (
+      flag === '-C' ||
+      flag === '-c' ||
+      flag === '--git-dir' ||
+      flag === '--work-tree' ||
+      flag === '--namespace' ||
+      flag === '--config-env'
+    ) {
       idx += 2
     } else {
       idx += 1
@@ -428,24 +446,27 @@ function checkGitStep(args: readonly string[]): RedlineVerdict | null {
   if (!sub) return null
 
   if (sub === 'push') {
-    const isForce = rest.some(
+    const isDestructivePush = rest.some(
       (a) =>
         a === '-f' ||
-        a === '--force' ||
-        a.startsWith('--force-with-lease') ||
-        a === '--force-if-includes' ||
+        a === '-d' ||
+        /^-[a-zA-Z]*[fd][a-zA-Z]*$/.test(a) ||
+        /^--fo(?:r(?:c(?:e)?)?)?(?:$|[-=])/.test(a) ||
+        /^--mi(?:r(?:r(?:o(?:r)?)?)?)?$/.test(a) ||
+        /^--de(?:l(?:e(?:t(?:e)?)?)?)?$/.test(a) ||
+        /^--pr(?:u(?:n(?:e)?)?)?$/.test(a) ||
         (a.startsWith('+') && a.length > 1),
     )
-    if (isForce) {
+    if (isDestructivePush) {
       return {
         code: 'DESTRUCTIVE_GIT_OR_FORCE_PUSH',
         target: `git ${args.join(' ')}`.slice(0, 120),
-        detail: 'Git force push can overwrite remote history',
+        detail: 'Git force, mirror, prune, or delete push can overwrite remote history',
       }
     }
   }
 
-  if (sub === 'reset' && rest.some((a) => a === '--hard')) {
+  if (sub === 'reset' && rest.some((a) => /^--ha(?:r(?:d)?)?$/.test(a))) {
     return {
       code: 'DESTRUCTIVE_GIT_OR_FORCE_PUSH',
       target: `git ${args.join(' ')}`.slice(0, 120),

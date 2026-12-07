@@ -15,6 +15,7 @@ import type {
   SessionSummary,
 } from '@shared/agent-host'
 import { harnessOf, type AgentId } from '@shared/agents'
+import { KETTU_ALLOW_PERSIST_OPTION_ID } from '@shared/permission-modes'
 import {
   BOT_DESCRIPTION_CHARS,
   BOT_MAX_AUTHORIZED_HOSTS,
@@ -3910,6 +3911,9 @@ export class BotManager {
         throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
       }
       if (tracked.snapshot.permission.manualOnce === true && opt?.kind === 'allow_always') {
+        throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+      }
+      if (answer.optionId === KETTU_ALLOW_PERSIST_OPTION_ID && actor !== 'user') {
         throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
       }
     }

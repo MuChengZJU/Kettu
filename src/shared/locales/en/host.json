@@ -769,7 +769,10 @@
     "acceptEdits": "Allow all edits in this session",
     "allowSession": "Always allow in this session",
     "allowSessionMode": "Switch this session to {{mode}}",
-    "allowSessionDescription": "Allow tool requests for the rest of this session"
+    "allowSessionDescription": "Allow tool requests for the rest of this session",
+    "allowPersistMcp": "Always trust MCP: {{target}}",
+    "allowPersistCommand": "Always allow: {{target}}",
+    "allowPersistDescription": "Save to Kettu approval allowlist across sessions, harnesses, and restarts"
   },
   "content": {
     "audioTooLarge": "Audio, {{size}}, too large to show",

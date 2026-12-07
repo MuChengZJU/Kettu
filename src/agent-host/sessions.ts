@@ -2,14 +2,17 @@
 // session lifecycle, sub-sessions, and the session index.
 
 import {
+  applyPersistentApprovalGrant,
   normalizeApprovalSettings,
   type ApprovalAnswerActor,
+  type PersistentApprovalGrant,
   type RedlineCode,
 } from '@shared/approval'
 import type { DeviceAccessAnswer, DeviceAccessDecision } from '@shared/device-agent'
 import type { ApprovalAuditLog } from './approval/audit'
 import { summarizeApprovalTarget, type ApprovalEngine } from './approval/engine'
 import type { ApprovalFacts } from './approval/facts'
+import { derivePersistentGrant } from './approval/rules'
 import type {
   GenUiAnswer,
   GenUiCreateRequest,
@@ -66,6 +69,7 @@ import {
   captureTaskPermissionFromConfig,
   effectiveModeOf,
   isReadOnlyPermissionMode,
+  KETTU_ALLOW_PERSIST_OPTION_ID,
   KETTU_ALLOW_SESSION_OPTION_ID,
   modeOptionIdFor,
   resolveInheritedParentMode,
@@ -907,6 +911,8 @@ export interface SessionManagerDeps {
   approvalEngine?: ApprovalEngine
   /** Append-only JSONL approval audit log. */
   approvalAudit?: ApprovalAuditLog
+  /** Persists a user-approved MCP/command grant back into ApprovalSettings and hot-reloads RuleEngine. */
+  persistApprovalGrant?: (grant: PersistentApprovalGrant) => Promise<void>
   agents: AgentManager
   projects: Projects
   scratch: ScratchFolders
@@ -1211,6 +1217,11 @@ interface PendingRequest {
   sessionAllow?: {
     allowOnceId: string
     action: SessionAlwaysAllowAction
+  }
+  /** Kettu-synthesized persistent "Always allow" metadata written back to ApprovalSettings when clicked. */
+  persistAllow?: {
+    allowOnceId: string
+    grant: PersistentApprovalGrant
   }
   /** True when L3 hard redline matched: must be confirmed manually once by the user. */
   manualOnce: boolean
@@ -8747,6 +8758,7 @@ export class SessionManager {
       apply: (output) => this.applyOutput(live, output),
       requestPermission: (request, signal) => this.requestPermission(live, request, signal),
       isApprovalManaged: () => this.isApprovalManaged(record.agentId),
+      isApprovalEnabled: () => this.isApprovalEnabled(),
       approvalMeta: () => ({
         agentId: record.agentId,
         origin: record.origin,
@@ -9010,6 +9022,11 @@ export class SessionManager {
         : {}),
       ...(this.isApprovalManaged(record.agentId) ? { approvalManaged: true } : {}),
     }
+  }
+
+  private isApprovalEnabled(): boolean {
+    if (!this.deps.approvalEngine) return false
+    return normalizeApprovalSettings(this.deps.settings().approval).enabled
   }
 
   private isApprovalManaged(agentId: AgentId): boolean {
@@ -21292,27 +21309,28 @@ export class SessionManager {
     live: Live,
     scope: PermissionScope,
     request: PermissionRequest,
+    scopeOwner: Live = live,
   ): string | null {
     // A plan, user question and an MCP server's request are the user's to answer, whatever the scope.
     if (request.plan !== undefined || request.elicitation || request.questions) return null
     const entry = live.thread.byId[request.toolEntryId]
     if (entry?.kind !== 'tool') return null
-    if (live.record.origin === 'bot_work') {
+    if (scopeOwner.record.origin === 'bot_work' || live.record.origin === 'bot_work') {
       const heuristicRisky = riskyRequest(entry.toolKind, entry.rawInput, request.shell)
       const computedRisk = request.risk ?? (heuristicRisky ? 'risky' : 'safe')
       if (computedRisk !== 'safe') return null
     }
-    const bot = live.record.bot
+    const bot = scopeOwner.record.bot ?? live.record.bot
     return scopeAnswer(
       scope,
-      workDir(live.record),
+      workDir(scopeOwner.record),
       {
         toolKind: entry.toolKind,
         locations: entry.locations.map((location) => location.path),
         options: request.options,
       },
       this.deps.platform,
-      bot ? (this.deps.botReadRoots?.(bot.botId, live.id) ?? []) : [],
+      bot ? (this.deps.botReadRoots?.(bot.botId, scopeOwner.id) ?? []) : [],
     )
   }
 
@@ -21395,13 +21413,17 @@ export class SessionManager {
   }
 
   /** The `allow_once` option a step's scope allows in its folder, or null to ask the user. */
-  private stepAnswer(live: Live, request: PermissionRequest): string | null {
+  private stepAnswer(
+    live: Live,
+    request: PermissionRequest,
+    scopeOwner: Live = live,
+  ): string | null {
     if (request.plan !== undefined || request.elicitation || request.questions) return null
     const entry = live.thread.byId[request.toolEntryId]
     if (entry?.kind !== 'tool') return null
     return scopeAnswer(
       STEP_SCOPE,
-      workDir(live.record),
+      workDir(scopeOwner.record),
       {
         toolKind: entry.toolKind,
         locations: entry.locations.map((location) => location.path),
@@ -21552,31 +21574,46 @@ export class SessionManager {
       policyVersion: number
     } | null = null
 
-    if (
-      !isInteractive &&
-      this.deps.approvalEngine &&
-      request.facts &&
-      this.isApprovalManaged(live.record.agentId)
-    ) {
-      const rootLive = this.rootLiveOf(live)
+    if (!isInteractive && this.deps.approvalEngine && request.facts && this.isApprovalEnabled()) {
+      const chain = this.ancestorsOf(live)
+      const rootLive = chain[chain.length - 1] ?? live
       const effectiveMode = this.effectiveCeilingMode(live, rootLive)
       const startedModeHold = this.hasReadOnlyStartedModeHold(live, rootLive)
-      const scopeActive =
-        live.routineScope !== null && (live.record.origin !== 'routine' || !live.routineTurnEnded)
-      const taskStepActive =
-        live.record.origin === 'task' && Boolean(this.deps.task?.current?.working(live.id))
-      const anyScopeActive = scopeActive || taskStepActive
-      const scopeAllowed = scopeActive
-        ? this.routineAnswer(live, live.routineScope!, request) !== null
-        : taskStepActive
-          ? this.stepAnswer(live, request) !== null
-          : true
-      const scopeBy: 'routine' | 'task' | 'bot' =
+      let anyScopeActive = false
+      let scopeAllowed = true
+      let scopeBy: 'routine' | 'task' | 'bot' =
         live.record.origin === 'bot_work' || live.record.origin === 'bot_main' || live.botTurn
           ? 'bot'
           : live.record.origin === 'task'
             ? 'task'
             : 'routine'
+      for (const ancestor of chain) {
+        const ancestorRoutineActive =
+          ancestor.routineScope !== null &&
+          (ancestor.record.origin !== 'routine' || !ancestor.routineTurnEnded)
+        if (ancestorRoutineActive) {
+          anyScopeActive = true
+          if (
+            ancestor.record.origin === 'bot_work' ||
+            ancestor.record.origin === 'bot_main' ||
+            ancestor.botTurn
+          ) {
+            scopeBy = 'bot'
+          }
+          if (this.routineAnswer(live, ancestor.routineScope!, request, ancestor) === null) {
+            scopeAllowed = false
+          }
+        }
+        const ancestorTaskActive =
+          ancestor.record.origin === 'task' && Boolean(this.deps.task?.current?.working(ancestor.id))
+        if (ancestorTaskActive) {
+          anyScopeActive = true
+          if (scopeBy !== 'bot') scopeBy = 'task'
+          if (this.stepAnswer(live, request, ancestor) === null) {
+            scopeAllowed = false
+          }
+        }
+      }
       const evaluation = await this.deps.approvalEngine.evaluate({
         requestId,
         hostId: this.deps.hostId ?? 'local',
@@ -21595,9 +21632,17 @@ export class SessionManager {
           cwd: workDir(live.record),
           userDataPath: this.deps.userDataPath ?? null,
           platform: this.deps.platform,
+          ...(request.safeTempExtra?.agentHome !== undefined
+            ? { agentHome: request.safeTempExtra.agentHome }
+            : {}),
+          ...(request.safeTempExtra?.agyAppDataDir !== undefined
+            ? { agyAppDataDir: request.safeTempExtra.agyAppDataDir }
+            : {}),
         },
         ...(request.adapterCandidate ? { adapterCandidate: request.adapterCandidate } : {}),
         ...(request.agyUserAskRules ? { agyUserAskRules: request.agyUserAskRules } : {}),
+        ...(request.agyUserAllowRules ? { agyUserAllowRules: request.agyUserAllowRules } : {}),
+        ...(request.autoAllowedTools ? { autoAllowedTools: request.autoAllowedTools } : {}),
       })
       if (evaluation.kind === 'auto_allow') {
         this.emit(live, [
@@ -21761,8 +21806,31 @@ export class SessionManager {
       !elicitation &&
       !request.nonBlocking &&
       !(asked?.kind === 'tool' && asked.question !== undefined)
+    const suppressAlwaysAllow = request.suppressAlwaysAllow === true
+    const allowOnceOptionForSynth =
+      baseOptions.find((option) => option.kind === 'allow_once') ?? null
+    const persistGrant =
+      !manualOnce &&
+      !suppressAlwaysAllow &&
+      approvalAsk?.allowSessionOption !== false &&
+      approvalAsk?.allowBatchAutoResolve !== false &&
+      computedRisk !== 'destructive' &&
+      isPlainToolRequest &&
+      !this.autoFixSessions.has(live.id) &&
+      request.facts &&
+      allowOnceOptionForSynth &&
+      this.isApprovalEnabled()
+        ? derivePersistentGrant(
+            request.facts,
+            this.deps.approvalEngine?.getSettings() ??
+              normalizeApprovalSettings(this.deps.settings().approval),
+          )
+        : null
     const sessionAllowAction =
-      manualOnce || approvalAsk?.allowSessionOption === false
+      manualOnce ||
+      suppressAlwaysAllow ||
+      approvalAsk?.allowSessionOption === false ||
+      persistGrant !== null
         ? null
         : resolveSessionAlwaysAllowAction({
             agentId: live.record.agentId,
@@ -21778,11 +21846,24 @@ export class SessionManager {
             options: baseOptions,
             allowFullAccess: this.allowsAgentFullAccess(live.record.agentId),
           })
-    const allowOnceForSession = sessionAllowAction
-      ? (baseOptions.find((option) => option.kind === 'allow_once') ?? null)
-      : null
+    const allowOnceForSession = sessionAllowAction ? allowOnceOptionForSynth : null
     let options = baseOptions
-    if (sessionAllowAction && allowOnceForSession) {
+    if (persistGrant && allowOnceOptionForSynth) {
+      const persistOption: PermissionOption = {
+        id: KETTU_ALLOW_PERSIST_OPTION_ID,
+        name:
+          persistGrant.kind === 'mcp_server'
+            ? t('permission.allowPersistMcp', { target: persistGrant.label })
+            : t('permission.allowPersistCommand', { target: persistGrant.label }),
+        kind: 'allow_always',
+        description: t('permission.allowPersistDescription'),
+      }
+      const nextOptions = [...baseOptions]
+      const allowIdx = nextOptions.findIndex((option) => option.kind === 'allow_once')
+      if (allowIdx >= 0) nextOptions.splice(allowIdx + 1, 0, persistOption)
+      else nextOptions.unshift(persistOption)
+      options = nextOptions
+    } else if (sessionAllowAction && allowOnceForSession) {
       const modeChoiceName =
         sessionAllowAction.kind === 'mode'
           ? (live.thread.session.config
@@ -21866,6 +21947,9 @@ export class SessionManager {
         nonBlocking: request.nonBlocking === true,
         ...(sessionAllowAction && allowOnceForSession
           ? { sessionAllow: { allowOnceId: allowOnceForSession.id, action: sessionAllowAction } }
+          : {}),
+        ...(persistGrant && allowOnceOptionForSynth
+          ? { persistAllow: { allowOnceId: allowOnceOptionForSynth.id, grant: persistGrant } }
           : {}),
         manualOnce,
         allowBatchAutoResolve,
@@ -22180,17 +22264,19 @@ export class SessionManager {
     }
   }
 
-  private rootLiveOf(live: Live): Live {
+  private ancestorsOf(live: Live): Live[] {
+    const chain: Live[] = [live]
+    const seen = new Set<string>([live.id])
     let current = live
-    const seen = new Set<string>([current.id])
     while (current.record.origin === 'subagent' && current.record.parentId !== null) {
       if (seen.has(current.record.parentId)) break
       seen.add(current.record.parentId)
       const parent = this.live.get(current.record.parentId)
       if (!parent) break
+      chain.push(parent)
       current = parent
     }
-    return current
+    return chain
   }
 
   private effectiveCeilingMode(live: Live, rootLive: Live): string | null {
@@ -22225,9 +22311,14 @@ export class SessionManager {
     if (isAllow && !pending.allowedActors.includes(actor)) {
       throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
     }
+    if (option.id === KETTU_ALLOW_PERSIST_OPTION_ID && actor !== 'user') {
+      throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+    }
     if (
       (pending.manualOnce || !pending.allowBatchAutoResolve) &&
-      (option.id === KETTU_ALLOW_SESSION_OPTION_ID || option.kind === 'allow_always')
+      (option.id === KETTU_ALLOW_SESSION_OPTION_ID ||
+        option.id === KETTU_ALLOW_PERSIST_OPTION_ID ||
+        option.kind === 'allow_always')
     ) {
       throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
     }
@@ -22298,6 +22389,7 @@ export class SessionManager {
     let given: PermissionAnswer
     const form = pending.elicitation?.kind === 'form' ? pending.elicitation : null
     let sessionAllow: PendingRequest['sessionAllow']
+    let persistAllow: PendingRequest['persistAllow']
     if ('answers' in answer) {
       if (!pending.questions) throw invalidParams(`Request ${requestId} asks no questions`)
       result = questionsResult(pending.questions, answer.answers, device)
@@ -22339,7 +22431,10 @@ export class SessionManager {
         ...(device ? { device } : {}),
         ...(relayed ? { relayed: { plugin: relayed.plugin, from: relayed.from } } : {}),
       }
-      if (optionId === KETTU_ALLOW_SESSION_OPTION_ID && pending.sessionAllow) {
+      if (optionId === KETTU_ALLOW_PERSIST_OPTION_ID && pending.persistAllow) {
+        persistAllow = pending.persistAllow
+        given = { optionId: pending.persistAllow.allowOnceId }
+      } else if (optionId === KETTU_ALLOW_SESSION_OPTION_ID && pending.sessionAllow) {
         sessionAllow = pending.sessionAllow
         given = { optionId: pending.sessionAllow.allowOnceId }
       } else {
@@ -22350,6 +22445,52 @@ export class SessionManager {
     live.answered.set(requestId, device ?? null)
     if (live.answered.size > ANSWERS_KEPT) {
       live.answered.delete(live.answered.keys().next().value!)
+    }
+    if (persistAllow) {
+      const { grant, allowOnceId } = persistAllow
+      const doPersist = this.deps.persistApprovalGrant
+        ? () => this.deps.persistApprovalGrant!(grant)
+        : this.deps.approvalEngine
+          ? async () => {
+              const next = applyPersistentApprovalGrant(
+                this.deps.approvalEngine!.getSettings(),
+                grant,
+              )
+              this.deps.approvalEngine!.updateSettings(next)
+            }
+          : null
+      if (doPersist) {
+        return doPersist()
+          .catch((error: unknown) => {
+            this.deps.diagnostics.log(
+              'warn',
+              `Session ${live.id} could not persist approval grant (${grant.label}): ${agentError(error).message}`,
+            )
+            if (this.live.get(live.id) === live) {
+              this.emit(live, [
+                {
+                  op: 'entry.update',
+                  id: pending.toolEntryId,
+                  changes: {
+                    permissionResult: {
+                      ...result,
+                      optionId: allowOnceId,
+                      kind: 'allow_once',
+                    },
+                  },
+                },
+              ])
+            }
+          })
+          .finally(() => {
+            pending.answer(given)
+            if (pending.outsideTurn) this.afterAnswer(live)
+            if (live.pendingInterSession.length > 0 && this.blockingWaitingCount(live) === 0) {
+              this.scheduleInterSessionDelivery(live, true)
+            }
+            this.touch(live.id)
+          })
+      }
     }
     if (sessionAllow?.action.kind === 'gate') {
       live.sessionAlwaysAllow = true
