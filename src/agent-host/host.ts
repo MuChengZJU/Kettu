@@ -204,6 +204,9 @@ import { writePullRequestDraft } from './pull-request-draft'
 import { lightTarget } from './light-model'
 import { reportDraftPrompt, writeReportDraft } from './report-draft'
 import { runThoughtTranslationWithFallback } from './thought-translation'
+import { normalizeApprovalSettings } from '@shared/approval'
+import { ApprovalAuditLog } from './approval/audit'
+import { ApprovalEngine } from './approval/engine'
 import { Diagnostics } from './diagnostics'
 import { isDiskFullError } from './disk-full'
 import { HostError, invalidParams, notFound } from './errors'
@@ -1095,6 +1098,8 @@ export class AgentHost {
   private stopping: Promise<void> | null = null
   private readonly stopStorageWatch: () => void
   private readonly catalog: readonly AgentDefinition[]
+  private readonly approvalAudit: ApprovalAuditLog
+  private readonly approvalEngine: ApprovalEngine
 
   private constructor(private readonly options: HostOptions) {
     const { platform } = options
@@ -1102,6 +1107,14 @@ export class AgentHost {
     setLocale(options.settings.locale)
     this.diagnostics = new Diagnostics({ mirrorTraffic: options.mirrorTraffic ?? false })
     const log = this.diagnostics.log.bind(this.diagnostics)
+    this.approvalAudit = new ApprovalAuditLog({
+      dirPath: path.join(options.userDataPath, 'approval-audit'),
+      onError: (err) => log('warn', `Approval audit log write failed: ${String(err)}`),
+    })
+    this.approvalEngine = new ApprovalEngine({
+      settings: normalizeApprovalSettings(options.settings.approval),
+      audit: this.approvalAudit,
+    })
     this.env = new EnvironmentService({
       platform,
       nodeRuntime: options.nodeRuntime,
@@ -2330,6 +2343,9 @@ export class AgentHost {
     })
     this.sessions = new SessionManager({
       platform,
+      userDataPath: options.userDataPath,
+      approvalEngine: this.approvalEngine,
+      approvalAudit: this.approvalAudit,
       agents: this.agents,
       projects: this.projects,
       scratch: this.scratch,
@@ -2780,8 +2796,8 @@ export class AgentHost {
             log('warn', `Failed to settle Bot work permission ${requestId}: ${String(error)}`)
           })
       },
-      botWorkRequestAnswered: (mainSessionId, requestId, answer, device) =>
-        this.bots.answerEscalatedWorkRequest(mainSessionId, requestId, answer, device),
+      botWorkRequestAnswered: (mainSessionId, requestId, answer, device, actor) =>
+        this.bots.answerEscalatedWorkRequest(mainSessionId, requestId, answer, device, actor),
       showingPorts: (sessionId) => this.bots?.showingPortsForMainSession(sessionId) ?? [],
       onUserPrompt: (sessionId) => this.bots?.onMainUserMessage(sessionId),
       task: taskHooks,
@@ -3064,8 +3080,8 @@ export class AgentHost {
           this.sessions.addBotWorkRequestEntry(mainSessionId, entry),
         settleBotWorkRequestEntry: (mainSessionId, requestId, result) =>
           this.sessions.settleBotWorkRequestEntry(mainSessionId, requestId, result),
-        respondWorkPermission: (workSessionId, requestId, answer, device) =>
-          this.sessions.respondFromBot(workSessionId, requestId, answer, device),
+        respondWorkPermission: (workSessionId, requestId, answer, device, actor) =>
+          this.sessions.respondFromBot(workSessionId, requestId, answer, device, actor),
         pendingWorkPermissions: (workSessionId) =>
           this.sessions.pendingWorkPermissions(workSessionId),
         countBotWorkSessions: (botId) => this.sessions.countBotWorkSessions(botId),
@@ -4016,6 +4032,9 @@ export class AgentHost {
     const previous = this.settings
     const previousHostName = this.localHostName()
     this.settings = next
+    if (next.approval !== undefined) {
+      this.approvalEngine.updateSettings(normalizeApprovalSettings(next.approval))
+    }
     if (this.localHostName() !== previousHostName) {
       this.bots.hostNameChanged()
     }
@@ -7427,7 +7446,7 @@ export class AgentHost {
         sessions.archive(sessionId, subSessions ?? true),
       'sessions.toolRename': ({ sessionId, title }) => sessions.rename(sessionId, title),
       'sessions.toolRespondPermission': async (
-        { sessionId, requestId, optionId, note, answers, values },
+        { sessionId, requestId, optionId, note, answers, values, actor, answeredByDevice },
         { device },
       ) => ({
         permissionResult: await sessions.respondFromBot(
@@ -7438,7 +7457,8 @@ export class AgentHost {
             : values
               ? { values }
               : { optionId: optionId!, ...(note === undefined ? {} : { note }) },
-          fromDevice(device),
+          answeredByDevice ?? fromDevice(device),
+          actor ?? 'bot',
         ),
       }),
       'sessions.copyBotWork': async ({ sessionId }) => ({

@@ -275,6 +275,9 @@
       "rejectOnce": "Denied",
       "rejectAlways": "Always denied",
       "allowedByRoutine": "Allowed by the routine",
+      "allowedByPolicy": "Auto-allowed",
+      "allowedByPolicyWithNote": "Auto-allowed · {{note}}",
+      "redlineSeal": "Redline · Manual once only",
       "deniedOutsideScope": "Denied automatically: outside what it may do",
       "allowedWithinBot": "Allowed within {{name}}'s level",
       "allowedWithinBotUnnamed": "Allowed within the Bot's level",
@@ -1048,34 +1051,13 @@
       "named": "{{hello}}, {{name}}",
       "first": "Hi, I’m Kettu",
       "lines": {
-        "morning": [
-          "Where shall we start?",
-          "What’s first?"
-        ],
-        "afternoon": [
-          "What’s next?",
-          "Time for the hard part"
-        ],
-        "evening": [
-          "Anything to wrap up?",
-          "Long day?"
-        ],
-        "late": [
-          "Take it slow",
-          "One more, then rest"
-        ],
-        "monday": [
-          "New week. What’s first?",
-          "Easing into Monday"
-        ],
-        "friday": [
-          "Friday. Wrap it up",
-          "Good week?"
-        ],
-        "weekend": [
-          "Busy weekend?",
-          "Something light today?"
-        ]
+        "morning": ["Where shall we start?", "What’s first?"],
+        "afternoon": ["What’s next?", "Time for the hard part"],
+        "evening": ["Anything to wrap up?", "Long day?"],
+        "late": ["Take it slow", "One more, then rest"],
+        "monday": ["New week. What’s first?", "Easing into Monday"],
+        "friday": ["Friday. Wrap it up", "Good week?"],
+        "weekend": ["Busy weekend?", "Something light today?"]
       }
     },
     "branchHint": "The session starts on this branch",

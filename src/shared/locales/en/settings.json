@@ -1752,6 +1752,44 @@
         "description": "Allow regular sessions to call handoff_to_bot to delegate work to your Bots."
       }
     },
+    "approval": {
+      "group": "Unified approval interceptor",
+      "note": "Enforces L3 hard redlines, silent allowlists for safe reads and trusted MCPs, and append-only audit logs across managed harnesses.",
+      "keywords": "approval redline gate security audit manualOnce agy-fast",
+      "unupgradedHost": "This host has not upgraded to the unified approval interceptor and runs with legacy native permission logic.",
+      "enabled": {
+        "name": "Enable unified approval interceptor",
+        "description": "Apply L3 manual-once redlines, silent safe allowlists, and audit logging on managed harnesses."
+      },
+      "forceManualAll": {
+        "name": "Force manual confirmation (global override)",
+        "description": "Emergency switch: require manual approval for every tool call, overriding allowlists and session grants."
+      },
+      "harnesses": {
+        "name": "Managed harnesses",
+        "description": "Choose which harnesses are covered by the unified approval interceptor."
+      },
+      "trustedMcp": {
+        "name": "Trusted MCP servers",
+        "description": "Comma-separated trusted MCP server names or server/tool entries (defaults to agy-fast; sensitive writes and dangerous deletes still trigger redlines).",
+        "placeholder": "agy-fast"
+      },
+      "commandPrefixes": {
+        "name": "Allowed safe command prefixes",
+        "description": "Comma-separated command prefixes allowed silently (unsafe prefixes such as sh -c or rm are ignored).",
+        "placeholder": "pnpm test, cargo check"
+      },
+      "forceAsk": {
+        "name": "Force-ask match patterns",
+        "description": "Comma-separated commands or MCP patterns that always require confirmation (e.g. git commit, mcp:prod-*).",
+        "placeholder": "git commit, mcp:prod-*"
+      },
+      "explanationTemplate": {
+        "name": "Approval explanation template",
+        "description": "Leave empty for the built-in explanation; supports {reason} {action} {target} {cwd} {rule}.",
+        "placeholder": "{reason}"
+      }
+    },
     "signOutShared": {
       "title": "Sign out of {{name}}?",
       "body": "{{name}} shares its sign-in with the Antigravity app and CLI, so they are signed out too.",

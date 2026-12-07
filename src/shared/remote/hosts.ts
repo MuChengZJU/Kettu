@@ -1,6 +1,7 @@
 // Other hosts this computer connects to as a device: what it keeps of each, how each connection
 // is doing, and how pasting a pairing link into Add host goes. The remote host owns the list.
 
+import type { WelcomeApprovalInfo } from '../approval'
 import type { Platform } from '../platform'
 import { parseDirectAddress } from './address'
 import { DEVICE_ID, isDeviceName, normalizeDeviceName } from './device'
@@ -175,7 +176,13 @@ export type HostConnection =
    * `relay`, in the `region` its signed list names or, with `own`, the relay the host's owner runs;
    * `terminal` while its owner allows devices the terminal.
    */
-  | { state: 'online'; address: DirectAddress; terminal?: true; features?: string[] }
+  | {
+      state: 'online'
+      address: DirectAddress
+      terminal?: true
+      features?: string[]
+      approval?: WelcomeApprovalInfo
+    }
   | {
       state: 'online'
       relay: string
@@ -184,6 +191,7 @@ export type HostConnection =
       own?: true
       terminal?: true
       features?: string[]
+      approval?: WelcomeApprovalInfo
     }
   /** Not reached; tried again with backoff. `relay` says what the relay answered, if anything. */
   | { state: 'offline'; relay?: RelayProblem }

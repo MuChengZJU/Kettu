@@ -1742,6 +1742,44 @@
         "description": "允许普通会话里的智能体调用 handoff_to_bot 把任务委派给你的 Bot。"
       }
     },
+    "approval": {
+      "group": "统一审批拦截器",
+      "note": "对受管引擎统一执行 L3 红线拦截、安全只读/信任 MCP 静默放行与不可篡改审计落盘。",
+      "keywords": "审批 红线 拦截 安全 审计 manualOnce agy-fast",
+      "unupgradedHost": "该主机尚未升级统一审批底座，当前按旧版原生权限逻辑运行。",
+      "enabled": {
+        "name": "启用统一审批底座",
+        "description": "对选中的受管引擎开启红线强制单次确认、安全白名单静默放行与审计日志。"
+      },
+      "forceManualAll": {
+        "name": "强制人工确认（全局覆盖）",
+        "description": "一键应急开关：开启后所有工具调用均须人工确认，优先级高于白名单与会话放行。"
+      },
+      "harnesses": {
+        "name": "受管引擎",
+        "description": "选择纳入统一审批拦截器覆盖的 Harness 引擎。"
+      },
+      "trustedMcp": {
+        "name": "信任的 MCP 服务",
+        "description": "以逗号分隔的受信任 MCP 服务名或 server/tool（默认包含 agy-fast；写敏感路径或危险删除仍触发红线）。",
+        "placeholder": "agy-fast"
+      },
+      "commandPrefixes": {
+        "name": "额外允许的安全命令前缀",
+        "description": "以逗号分隔允许静默放行的命令前缀（自动过滤 sh -c / rm 等危险前缀）。",
+        "placeholder": "pnpm test, cargo check"
+      },
+      "forceAsk": {
+        "name": "强制人工确认匹配规则",
+        "description": "以逗号分隔始终要求人工确认的命令或 MCP 规则（例如 git commit, mcp:prod-*）。",
+        "placeholder": "git commit, mcp:prod-*"
+      },
+      "explanationTemplate": {
+        "name": "审批说明自定义模板",
+        "description": "留空使用内置中文风险说明；支持占位符 {reason} {action} {target} {cwd} {rule}。",
+        "placeholder": "{reason}"
+      }
+    },
     "signOutShared": {
       "title": "退出 {{name}} 的登录？",
       "body": "{{name}} 和 Antigravity 应用、CLI 共用一份登录，它们也会一起退出。",

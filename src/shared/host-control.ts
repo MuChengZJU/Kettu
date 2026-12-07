@@ -8,6 +8,7 @@ import type { ArtifactImportResult } from './artifacts'
 import type { ArtifactExportFormat, ArtifactTypeInfo, ExportedFile } from './artifact-types'
 import type { SheetResults } from './artifact-sheet'
 import type { AttachmentGrant } from './attachments'
+import type { WelcomeApprovalInfo } from './approval'
 import type { BotRemoteAnswer, BotRemoteCall, BotRemoteEvent } from './bots'
 import type { HostBridgeAnswer, HostBridgeCall, HostBridgeEvent } from './host-dispatch'
 import type {
@@ -762,6 +763,8 @@ export type MainToRemoteHost =
       webRoot?: string
       /** Whether devices may use the terminal; `remote-host:terminal` says when it changes. */
       terminal: boolean
+      /** Live unified approval interceptor status; `remote-host:approval` says when it changes. */
+      approval?: WelcomeApprovalInfo
       /**
        * The desktop app as a device of other hosts: the 32 bytes of its own X25519 private key, in
        * base64 and never logged, and its system as its hello names it. Absent under the daemon.
@@ -826,6 +829,7 @@ export type MainToRemoteHost =
   | { type: 'remote-host:device-socket'; requestId: number; socketPath: string | null }
   // The owner allowed devices the terminal or stopped allowing it.
   | { type: 'remote-host:terminal'; allowed: boolean }
+  | { type: 'remote-host:approval'; approval: WelcomeApprovalInfo }
   | { type: 'remote-host:locale'; locale: Locale }
   // Adds a device the parent vouches for: one that set up this host over SSH, or a computer this
   // computer was just added to; every other device hears it joined.

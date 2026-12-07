@@ -273,6 +273,7 @@ import type {
   CommandOrigin,
   StopReason,
   ThreadEntry,
+  FromDevice,
   ToolEntry,
   ToolKind,
   UserContent,
@@ -2819,6 +2820,8 @@ export interface HostContract {
       note?: string
       answers?: QuestionAnswer[]
       values?: FormValues
+      actor?: 'user' | 'bot' | 'relay'
+      answeredByDevice?: FromDevice
     }
     result: { permissionResult: NonNullable<ToolEntry['permissionResult']> }
   }

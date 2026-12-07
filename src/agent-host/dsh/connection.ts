@@ -36,7 +36,14 @@ import {
   type MapperOutput,
   type SubagentState,
 } from '../session-updates'
-import { SessionMapper, tokenTotals } from './mapper'
+import type { Platform } from '@shared/platform'
+import {
+  buildApprovalFacts,
+  extractToolInputSignals,
+  type ApprovalEffectKind,
+} from '../approval/facts'
+import type { AdapterCandidate } from '../approval/rules'
+import { dshShellOf, SessionMapper, SHELL_TOOLS, tokenTotals } from './mapper'
 import {
   CONFIG,
   DEFAULT_LEVEL,
@@ -1292,6 +1299,56 @@ export class DshConnection implements AgentConnection {
   ): Promise<ApprovalOutcome> {
     const target = this.targetFor(params.sessionId)
     if (!target || !params.callId) return 'cancelled'
+    const approvalManaged = target.isApprovalManaged?.() === true
+    const mapper = this.children.get(params.sessionId)?.mapper ?? session.mapper
+    const call = mapper.call(params.callId)
+    const rawToolName = call?.name ?? 'unknown'
+    const explicitShell = dshShellOf(rawToolName)
+    const approvalFacts = approvalManaged
+      ? await (async () => {
+          const meta = target.approvalMeta?.()
+          const effectKind: ApprovalEffectKind = rawToolName.startsWith('mcp__')
+            ? 'mcp'
+            : rawToolName === 'read_file' || rawToolName === 'read'
+              ? 'read'
+              : rawToolName === 'grep' || rawToolName === 'glob' || rawToolName === 'search'
+                ? 'search'
+                : rawToolName === 'write_file' ||
+                    rawToolName === 'edit_file' ||
+                    rawToolName === 'write' ||
+                    rawToolName === 'edit'
+                  ? 'write'
+                  : SHELL_TOOLS.has(rawToolName) ||
+                      rawToolName === 'shell' ||
+                      rawToolName === 'run_command'
+                    ? 'execute'
+                    : 'other'
+          const signals = call
+            ? extractToolInputSignals(rawToolName, effectKind, call.args)
+            : { commands: [], readPaths: [], writePaths: [], deletePaths: [], urls: [] }
+          return buildApprovalFacts({
+            harness: 'deepseek',
+            agentId: meta?.agentId ?? 'deepseek',
+            sessionId: params.sessionId,
+            rootSessionId: meta?.rootSessionId ?? session.id,
+            origin: meta?.origin ?? 'user',
+            isSubagent: params.sessionId !== session.id || meta?.origin === 'subagent',
+            toolCallId: params.callId!,
+            rawToolName,
+            effectKind,
+            cwd: session.cwd,
+            platform: process.platform as Platform,
+            ...(explicitShell ? { shell: explicitShell } : {}),
+            rawArgs: call?.args ?? null,
+            ...signals,
+            completeness: !call || !call.argsValid ? 'unparseable' : 'complete',
+          })
+        })()
+      : undefined
+    const adapterCandidate: AdapterCandidate | undefined =
+      approvalManaged && !session.plan && session.preset === 'danger-full-access'
+        ? { source: 'full_access', optionId: OPTION.allow }
+        : undefined
     const request = {
       toolCallId: params.callId,
       toolEntryId: `t:${params.callId}`,
@@ -1300,9 +1357,12 @@ export class DshConnection implements AgentConnection {
         { id: OPTION.allow, name: t('permission.allowOnce'), kind: 'allow_once' as const },
         { id: OPTION.reject, name: t('dsh.permission.reject'), kind: 'reject_once' as const },
       ],
+      ...(explicitShell ? { shell: explicitShell } : {}),
+      ...(approvalFacts ? { facts: approvalFacts } : {}),
+      ...(adapterCandidate ? { adapterCandidate } : {}),
     }
     // 会话已切到完全访问（含正在运行的回合与已启动原生子代理）时自动放行，但先遵守 PLUG-7 插件预检。
-    if (!session.plan && session.preset === 'danger-full-access') {
+    if (!approvalManaged && !session.plan && session.preset === 'danger-full-access') {
       if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
         const denied = await target.checkPermissionPlugin(request, signal)
         if (denied !== null) {

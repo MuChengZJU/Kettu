@@ -364,6 +364,19 @@ export function PermissionEntry({
     }
   }
 
+  const manualOnce = permission?.manualOnce === true
+  const rawReason = permission?.reason ?? entry.description
+  const reasonContent = manualOnce ? (
+    <span className="flex flex-col gap-1">
+      <span className="inline-flex w-fit items-center rounded border border-danger/30 bg-danger/10 px-1.5 py-0.5 text-[11px] font-medium text-danger">
+        {t('permission.answer.redlineSeal')}
+      </span>
+      {rawReason ? <span>{rawReason}</span> : null}
+    </span>
+  ) : (
+    rawReason
+  )
+
   return (
     <div
       ref={ref}
@@ -380,8 +393,8 @@ export function PermissionEntry({
           action={action}
           target={target ?? undefined}
           toolIcon={<Icon icon={KIND_GLYPH[entry.toolKind]} size={12} />}
-          risk={risk}
-          reason={permission?.reason ?? entry.description}
+          risk={manualOnce ? 'destructive' : risk}
+          reason={reasonContent}
           previewTitle={t('permission.card.touches')}
           preview={preview}
           scopes={[first ?? 'once']}
@@ -404,19 +417,23 @@ export function PermissionEntry({
               {plainName(option.name)}
             </button>
           ))}
-          trailingActions={rest.map((s) => (
-            <button
-              key={s}
-              type="button"
-              className="ui-prc__btn ks-permission__always"
-              disabled={busy}
-              title={allowNote(s)}
-              onClick={() => void respond(answers.allows[s])}
-            >
-              <Icon icon={TickDouble02Icon} size={14} />
-              {allowWords(s)}
-            </button>
-          ))}
+          trailingActions={
+            manualOnce
+              ? []
+              : rest.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    className="ui-prc__btn ks-permission__always"
+                    disabled={busy}
+                    title={allowNote(s)}
+                    onClick={() => void respond(answers.allows[s])}
+                  >
+                    <Icon icon={TickDouble02Icon} size={14} />
+                    {allowWords(s)}
+                  </button>
+                ))
+          }
           labels={labels}
         >
           {more.length > 0 ? more : undefined}

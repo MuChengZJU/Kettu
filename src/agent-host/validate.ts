@@ -3797,7 +3797,30 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       return { sessionId: sessionId(o), title: o.title === null ? null : string(o, 'title', 200) }
     },
-    'sessions.toolRespondPermission': (params) => permissionResponseParams(params),
+    'sessions.toolRespondPermission': (params) => {
+      const base = permissionResponseParams(params)
+      const o = fields(params)
+      let actor: 'user' | 'bot' | 'relay' | undefined
+      if (o.actor !== undefined) {
+        if (o.actor !== 'user' && o.actor !== 'bot' && o.actor !== 'relay') {
+          throw invalidParams('actor must be user, bot, or relay')
+        }
+        actor = o.actor
+      }
+      let answeredByDevice: { id: string; name: string } | undefined
+      if (o.answeredByDevice !== undefined) {
+        const d = fields(o.answeredByDevice)
+        answeredByDevice = {
+          id: string(d, 'id', ID_CHARS),
+          name: string(d, 'name', 200),
+        }
+      }
+      return {
+        ...base,
+        ...(actor !== undefined ? { actor } : {}),
+        ...(answeredByDevice !== undefined ? { answeredByDevice } : {}),
+      }
+    },
     'sessions.copyBotWork': session,
     'sessions.deleteBotWork': session,
     'sessions.botWorkDelivery': (params) => {
