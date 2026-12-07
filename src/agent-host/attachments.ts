@@ -8,7 +8,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readdir, readFile, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { AttachmentBytes, PromptCapabilities } from '@shared/agent-host'
 import {
   ATTACHMENT_BYTES,
@@ -183,6 +183,16 @@ function modelImageType(data: Uint8Array): string | null {
 const PLAIN_EXTENSION = /^\.[a-z0-9]{1,16}$/
 
 type Named = Pick<AttachmentRecord, 'type' | 'name' | 'hash' | 'mimeType' | 'extension'>
+
+function extensionForSentBytes(mimeType: string, name?: string): string {
+  if (name) {
+    const extension = path.extname(name).toLowerCase()
+    if (PLAIN_EXTENSION.test(extension)) return extension
+  }
+  return (
+    EXTENSIONS[mimeType] ?? TEXT_EXTENSIONS.get(mimeType) ?? (isTextType(mimeType) ? '.txt' : '')
+  )
+}
 
 function fileName(record: Named): string {
   if (record.type === 'file') {
@@ -548,6 +558,26 @@ export class Attachments {
     return pathToFileURL(file).href
   }
 
+  /**
+   * Saves raw bytes into `attachments/sent/` by SHA-256 and inferred extension, returning a
+   * `file://` URI. Reuses the 30-day `sent/` GC lifecycle for direct image or resend fallbacks.
+   */
+  async sentBytes(data: Uint8Array, mimeType: string, name?: string): Promise<string> {
+    const hash = createHash('sha256').update(data).digest('hex')
+    const file = path.join(this.sentDir, `${hash}${extensionForSentBytes(mimeType, name)}`)
+    try {
+      await mkdir(this.sentDir, { recursive: true, mode: 0o700 })
+      await writeFile(file, data, { mode: 0o600 })
+      notifyStorageWrite(file, true)
+    } catch (error) {
+      notifyStorageWrite(file, false, error)
+      throw error
+    }
+    const at = new Date(this.now())
+    await utimes(file, at, at)
+    return pathToFileURL(file).href
+  }
+
   async remove(id: string): Promise<void> {
     this.get(id)
     await this.release([id])
@@ -663,6 +693,41 @@ export interface SentAttachment {
   block: PromptBlock
   changes: Pick<Attachment, 'uri' | 'sent' | 'size' | 'blob'>
   blob: StoredBlob | null
+  notice?: string
+}
+
+export interface SendAttachmentOptions {
+  /** Maximum serialized wire bytes allowed for an inline block before degrading to `resource_link`. */
+  maxInlineBytes?: number
+  /** When true, attach a readable local path hint in `notice` whenever degraded by `maxInlineBytes`. */
+  linkNotice?: boolean
+}
+
+/** Exact UTF-8 JSON wire size of one `PromptBlock` inside a JSON-RPC array (including separator). */
+export function serializedPromptBlockBytes(block: PromptBlock): number {
+  return Buffer.byteLength(JSON.stringify(block), 'utf8') + 1
+}
+
+/** Readable hint injected into the agent prompt when an attachment is degraded to a link. */
+export function linkedAttachmentNotice(params: {
+  name: string
+  uri: string
+  mimeType: string | null
+  size: number | null
+}): string {
+  let localPath = params.uri
+  if (params.uri.startsWith('file://')) {
+    try {
+      localPath = fileURLToPath(params.uri)
+    } catch {
+      localPath = params.uri
+    }
+  }
+  const meta = [
+    params.mimeType ?? 'file',
+    ...(params.size !== null ? [`${params.size} bytes`] : []),
+  ].join(', ')
+  return `[Attachment "${params.name}" (${meta}) exceeds the 64 KiB inline limit and is linked at ${localPath} - read it on demand in slices with your file tool.]`
 }
 
 /**
@@ -674,21 +739,52 @@ export async function sendAttachment(
   store: Attachments,
   record: AttachmentRecord,
   prompt: PromptCapabilities | null,
+  options?: SendAttachmentOptions,
 ): Promise<SentAttachment> {
+  const maxInlineBytes = options?.maxInlineBytes
+  const exceedsInline = (block: PromptBlock): boolean =>
+    maxInlineBytes !== undefined && serializedPromptBlockBytes(block) > maxInlineBytes
+  const noticeFor = (uri: string, size: number | null): string | undefined =>
+    options?.linkNotice
+      ? linkedAttachmentNotice({ name: record.name, uri, mimeType: record.mimeType, size })
+      : undefined
+
   if (record.type === 'text') {
     const data = await store.bytes(record)
     const blob = { hash: record.hash!, mime: record.mimeType!, data: new Uint8Array(data) }
+    const text = data.toString('utf8')
     if (prompt?.embeddedContext) {
       // Under a copy of its own, which stays after the draft's goes, so the URI still opens.
       const uri = await store.sentLink(record, data)
+      const block = pastedTextBlock(text, uri, record.mimeType!)
+      if (exceedsInline(block)) {
+        const notice = noticeFor(uri, record.size)
+        return {
+          block: linkBlock(uri, record.name, record.mimeType, record.size),
+          changes: { uri, sent: 'linked', size: record.size, blob: blob.hash },
+          blob,
+          ...(notice ? { notice } : {}),
+        }
+      }
       return {
-        block: pastedTextBlock(data.toString('utf8'), uri, record.mimeType!),
+        block,
         changes: { uri, sent: 'embedded', size: record.size, blob: blob.hash },
         blob,
       }
     }
+    const block = pastedTextBlock(text, null, record.mimeType!)
+    if (exceedsInline(block)) {
+      const uri = await store.sentLink(record, data)
+      const notice = noticeFor(uri, record.size)
+      return {
+        block: linkBlock(uri, record.name, record.mimeType, record.size),
+        changes: { uri, sent: 'linked', size: record.size, blob: blob.hash },
+        blob,
+        ...(notice ? { notice } : {}),
+      }
+    }
     return {
-      block: pastedTextBlock(data.toString('utf8'), null, record.mimeType!),
+      block,
       changes: { uri: null, sent: 'inline', size: record.size, blob: blob.hash },
       blob,
     }
@@ -704,10 +800,20 @@ export async function sendAttachment(
         data: data.toString('base64'),
         ...(original ? { uri: original } : {}),
       }
+      if (!exceedsInline(block)) {
+        return {
+          block,
+          changes: { uri: original, sent: 'image', size: record.size, blob: blob.hash },
+          blob,
+        }
+      }
+      const uri = original ?? (await store.sentLink(record, data))
+      const notice = noticeFor(uri, record.size)
       return {
-        block,
-        changes: { uri: original, sent: 'image', size: record.size, blob: blob.hash },
+        block: linkBlock(uri, record.name, record.mimeType, record.size),
+        changes: { uri, sent: 'linked', size: record.size, blob: blob.hash },
         blob,
+        ...(notice ? { notice } : {}),
       }
     }
     // A pasted image has no file of its own, so the link goes to a copy.
@@ -743,11 +849,14 @@ export async function sendAttachment(
     record.mimeType,
     prompt,
     resolved.size,
+    maxInlineBytes !== undefined ? { maxInlineBytes } : undefined,
   )
+  const notice = sent.downgraded ? noticeFor(uri, sent.size) : undefined
   return {
     block: sent.block,
     changes: { uri, sent: sent.sent, size: sent.size, blob: null },
     blob: null,
+    ...(notice ? { notice } : {}),
   }
 }
 
@@ -762,13 +871,30 @@ export async function embedFile(
   mimeType: string | null,
   prompt: PromptCapabilities | null,
   size: number,
-): Promise<{ block: PromptBlock; sent: 'embedded' | 'linked'; size: number }> {
+  options?: { maxInlineBytes?: number },
+): Promise<{
+  block: PromptBlock
+  sent: 'embedded' | 'linked'
+  size: number
+  downgraded?: boolean
+}> {
   if (prompt?.embeddedContext && size <= EMBED_BYTES) {
     const data = await readGranted(real, name)
     const text = data.byteLength <= EMBED_BYTES ? textOf(data) : null
     if (text !== null) {
       const type = isTextType(mimeType) ? mimeType! : 'text/plain'
       const block: PromptBlock = { type: 'resource', resource: { uri, mimeType: type, text } }
+      if (
+        options?.maxInlineBytes !== undefined &&
+        serializedPromptBlockBytes(block) > options.maxInlineBytes
+      ) {
+        return {
+          block: linkBlock(uri, name, mimeType, data.byteLength),
+          sent: 'linked',
+          size: data.byteLength,
+          downgraded: true,
+        }
+      }
       return { block, sent: 'embedded', size: data.byteLength }
     }
   }

@@ -7,6 +7,12 @@ export const ATTACHMENT_LIMIT = 20
 /** All of a prompt, counted as sent: its text, and its images in base64. */
 export const PROMPT_BYTES = 10 * 1024 * 1024
 
+/** Single JSON-RPC line limit for Antigravity (`agy --acp`) stdin scanner. */
+export const ANTIGRAVITY_PROMPT_WIRE_BYTES = 65_536
+
+/** Safety headroom reserved for JSON-RPC framing, sessionId and trailing newline. */
+export const ANTIGRAVITY_RPC_ENVELOPE_BYTES = 1024
+
 /** An attachment's share of `PROMPT_BYTES`: base64 is a third larger than the bytes. */
 export function sentBytes(size: number): number {
   return Math.ceil((size * 4) / 3)
