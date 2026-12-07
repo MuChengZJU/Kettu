@@ -4821,7 +4821,7 @@ describe("agy's steered /compact and error notices", () => {
 
     const countBeforeRejectedSteer = writtenLines.length
     await expect(
-      connection.steer(sessionId, text(exactFrameText('_session/steering', nextId++, 65_537))),
+      connection.steer(sessionId, text(exactFrameText('_session/steering', nextId, 65_537))),
     ).rejects.toMatchObject({ code: -32602 })
     expect(writtenLines).toHaveLength(countBeforeRejectedSteer)
 
