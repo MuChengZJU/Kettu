@@ -104,6 +104,29 @@ export function permissionModeRank(harness: RankedHarness, mode: string): ModeRa
   return Object.hasOwn(MODE_RANKS[harness], mode) ? MODE_RANKS[harness][mode]! : null
 }
 
+const READ_ONLY_MODES_BY_HARNESS: Readonly<Record<RankedHarness, ReadonlySet<string>>> = {
+  'claude-code': new Set(['plan']),
+  codex: new Set(['read-only']),
+  deepseek: new Set(['plan', 'read-only']),
+  antigravity: new Set(['plan']),
+}
+
+/**
+ * Whether `mode` is an exact, recognized read-only / planning mode for `agentId`'s harness.
+ * Fails closed when `agentId` is omitted or belongs to an unknown/unranked harness, and rejects
+ * non-canonical spellings (e.g. `"readonly"` on Codex) so callers never skip worktree isolation
+ * or folder write-locking without actually entering read-only mode.
+ */
+export function isReadOnlyPermissionMode(
+  mode: string | null | undefined,
+  agentId?: AgentId | null,
+): boolean {
+  if (typeof mode !== 'string' || !agentId) return false
+  const harness = harnessOf(agentId)
+  if (!isRankedHarness(harness)) return false
+  return READ_ONLY_MODES_BY_HARNESS[harness].has(mode)
+}
+
 /** 校验某原生权限模式是否在 Bot 对话入口上限（read / write / commands / full）允许范围内。 */
 export function botModeAllowedByCeiling(
   agentId: AgentId,

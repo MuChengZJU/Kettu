@@ -63,9 +63,21 @@ export function scopeOfLevel(level: Exclude<BotGrantLevel, 'full'>): PermissionS
  */
 export function botWorktreeForLevel(
   level: BotGrantLevel,
-  options?: { workspace?: boolean; extraFolder?: boolean },
+  options?: {
+    workspace?: boolean
+    extraFolder?: boolean
+    worktree?: boolean
+    readOnlyMode?: boolean
+  },
 ): boolean {
-  if (options?.workspace || options?.extraFolder) return false
+  if (
+    options?.workspace ||
+    options?.extraFolder ||
+    options?.worktree === false ||
+    options?.readOnlyMode
+  ) {
+    return false
+  }
   return level !== 'read'
 }
 

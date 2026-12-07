@@ -56,6 +56,7 @@ import {
   botModeAllowedByCeiling,
   captureTaskPermissionFromConfig,
   effectiveModeOf,
+  isReadOnlyPermissionMode,
   KETTU_ALLOW_SESSION_OPTION_ID,
   modeOptionIdFor,
   resolveInheritedParentMode,
@@ -5929,7 +5930,13 @@ export class SessionManager {
     const level = params.level
     let worktree: WorktreeRecord | undefined
     let newWorktree = false
-    if (botWorktreeForLevel(level, { extraFolder: params.registerProject === false })) {
+    if (
+      botWorktreeForLevel(level, {
+        extraFolder: params.registerProject === false,
+        worktree: params.worktree,
+        readOnlyMode: isReadOnlyPermissionMode(params.mode, params.agentId),
+      })
+    ) {
       worktree = await this.createBotWorktree(projectPath, params.title)
       newWorktree = worktree !== undefined
     }
@@ -10527,8 +10534,8 @@ export class SessionManager {
       title?: string
       /** Optional BCP 47 UI language tag of the client sending the first message. */
       language?: string
-      /** A new worktree to work in, cut from `base`; a sub-session takes its parent's instead. */
-      worktree?: { base: string; branch?: string; repositories?: string[] }
+      /** A new worktree to work in, cut from `base`, or `false` to explicitly disable Bot default worktree. */
+      worktree?: { base: string; branch?: string; repositories?: string[] } | false
       /** A role to start as, by its reference. */
       role?: string
       /** Permission ceiling enforced on this session (e.g. remote Bot work sessions). */
@@ -10623,12 +10630,19 @@ export class SessionManager {
           : params.scope
             ? grantLevelOfScope(params.scope.level)
             : 'read'
-      if (botWorktreeForLevel(botLevel, { extraFolder: params.registerProject === false })) {
+      const requestedMode = typeof params.options?.mode === 'string' ? params.options.mode : null
+      if (
+        botWorktreeForLevel(botLevel, {
+          extraFolder: params.registerProject === false,
+          worktree: params.worktree === false ? false : undefined,
+          readOnlyMode: isReadOnlyPermissionMode(requestedMode, params.agentId),
+        })
+      ) {
         const text = params.title?.trim() || (prompt && fallbackTitle(prompt)) || ''
         worktree = await this.createBotWorktree(projectPath, text)
         newWorktree = worktree !== undefined
       }
-    } else if (params.worktree !== undefined) {
+    } else if (params.worktree !== undefined && params.worktree !== false) {
       if (scratch.contains(projectPath)) {
         throw invalidParams(t('session.worktreeNeedsRepo'))
       }
@@ -11564,7 +11578,7 @@ export class SessionManager {
       projectPath: string | null
       parentId?: string
       preparedId?: string
-      worktree?: { base: string; branch?: string; repositories?: string[] }
+      worktree?: { base: string; branch?: string; repositories?: string[] } | false
       startedBy?: string
       from?: FromSession
       scope?: PermissionScope
@@ -11572,7 +11586,7 @@ export class SessionManager {
     },
     portId?: string,
   ): { preparedId: string; explicit: boolean } | null {
-    if (params.worktree !== undefined) return null
+    if (params.worktree !== undefined && params.worktree !== false) return null
     if (params.preparedId !== undefined) {
       return { preparedId: params.preparedId, explicit: true }
     }
