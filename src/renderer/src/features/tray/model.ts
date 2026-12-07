@@ -180,10 +180,11 @@ export function limitsView(
   local: readonly AgentStatus[],
   others: readonly TrayHostAgents[],
   now: number,
+  options?: { hideGoogleClaudeGptLimits?: boolean },
 ): LimitsView {
   const agents = shownAgents(local)
   const readings = newestReadings([{ hostId: null, agents }, ...others])
-  const { cards } = usageCards([{ hostId: null, agents }], readings, {}, {}, now)
+  const { cards } = usageCards([{ hostId: null, agents }], readings, {}, {}, now, options)
   const byId = new Map(agents.map((agent) => [agent.id, agent]))
   const cells: LimitCell[] = []
   for (const card of cards) {

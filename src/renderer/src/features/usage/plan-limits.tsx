@@ -17,7 +17,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui
 import { useHostInfo } from '@renderer/features/session/composer/host-info'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { countdown, planReset } from '@renderer/features/sidebar/plan-usage'
-import { useLimitView } from '@renderer/hooks/use-limit-view'
+import { useHideGoogleClaudeGptLimits, useLimitView } from '@renderer/hooks/use-limit-view'
 import {
   balanceLabel,
   limitLabel,
@@ -33,6 +33,7 @@ import {
 } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { currentLocale } from '@renderer/lib/i18n'
+import { expiredLimitsSignature } from '@renderer/lib/plan-readings'
 import { shownPercent } from '@renderer/lib/plan-limit'
 import type { LimitWay } from '@renderer/lib/plan-readings'
 import { useNow } from '@renderer/lib/use-now'
@@ -119,20 +120,20 @@ function HostPlanLimits({ used }: { used: Readonly<Record<string, readonly Agent
       )
     }
   }, [toRead])
-  const { cards, unreported, limitsOff } = usageCards(shownHosts, readings, used, reads, now)
-  // 停留 Usage 页期间若任意卡片的重置窗口到期，立即按窗口签名去重触发补刷。
+  const hideGoogleClaudeGptLimits = useHideGoogleClaudeGptLimits()
+  const rawResult = usageCards(shownHosts, readings, used, reads, now)
+  const { cards, unreported, limitsOff } = hideGoogleClaudeGptLimits
+    ? usageCards(shownHosts, readings, used, reads, now, { hideGoogleClaudeGptLimits })
+    : rawResult
+  // 停留 Usage 页期间若任意卡片的重置窗口到期，始终基于原始未过滤窗口签名去重触发补刷。
   const expiredRef = useRef<Map<string, string>>(new Map())
-  const expiredTokens = cards
+  const expiredTokens = rawResult.cards
     .map((card) => {
-      const expired = card.rings
-        .filter(
-          (ring) =>
-            ring.limit.resetsAt !== null &&
-            ring.limit.resetsAt <= now &&
-            ring.limit.observedAt < ring.limit.resetsAt,
-        )
-        .map((ring) => `${ring.limit.window}@${ring.limit.resetsAt}`)
-      return expired.length > 0 ? `${card.key}=${expired.join(',')}` : null
+      const sig = expiredLimitsSignature(
+        card.rings.map((ring) => ring.limit),
+        now,
+      )
+      return sig ? `${card.key}=${sig}` : null
     })
     .filter((entry): entry is string => entry !== null)
     .join('\n')
