@@ -415,8 +415,8 @@
       "kmb": "K / M / B"
     },
     "hideGoogleClaudeGptLimits": {
-      "name": "Hide Claude & GPT quota in Antigravity and Gemini",
-      "description": "Hides Claude and GPT model-pool meters on Antigravity and Gemini subscription cards across Usage, the sidebar, the composer and Settings. Low-quota warnings and model limits stay active.",
+      "name": "Hide Claude & GPT quota on Antigravity and Gemini",
+      "description": "Hides the Claude and GPT meters on Antigravity and Gemini plans in Usage, the sidebar, the composer and Settings. Low-quota warnings and model limits still apply.",
       "keywords": "antigravity gemini claude gpt plan limits quota pool hide"
     },
     "clear": {
