@@ -325,7 +325,6 @@ import {
   type ReplacedValue,
 } from './agent-options'
 import {
-  antigravityPromptFrameBytes,
   blockBytes,
   embedFile,
   linkBlock,
@@ -15924,23 +15923,13 @@ export class SessionManager {
 
   private async ensureFallbackSentDir(): Promise<string> {
     if (!this.fallbackSentDir) {
-      this.fallbackSentDir = mkdtemp(path.join(os.tmpdir(), 'kettu-sent-'))
+      const created = mkdtemp(path.join(os.tmpdir(), 'kettu-sent-')).catch((error) => {
+        if (this.fallbackSentDir === created) this.fallbackSentDir = null
+        throw error
+      })
+      this.fallbackSentDir = created
     }
     return this.fallbackSentDir
-  }
-
-  private assertAntigravityWireBudget(
-    live: Live,
-    method: 'session/prompt' | '_session/steering',
-    wire: readonly PromptBlock[],
-  ): void {
-    if (harnessOf(live.record.agentId) !== 'antigravity') return
-    if (
-      antigravityPromptFrameBytes(method, live.record.acpSessionId, wire) >
-      ANTIGRAVITY_PROMPT_WIRE_BYTES
-    ) {
-      throw invalidParams(t('session.promptTooLarge'))
-    }
   }
 
   private async writeSentBytes(
@@ -16492,7 +16481,6 @@ export class SessionManager {
     live.autoSteering = true
     try {
       const resolved = await this.resolveAttachments(live, item.content)
-      this.assertAntigravityWireBudget(live, '_session/steering', resolved.wire)
       // Ensure the prior reply segment is closed before starting the new user turn.
       if (live.turn && !live.turn.ended && !live.turn.settledByWait) {
         this.emitWaitingTurnEnd(live, live.turn, this.now())
@@ -16697,7 +16685,6 @@ export class SessionManager {
     }
     const fromWaiting = live.thread.session.waitingBackground === true
     const resolved = await this.resolveAttachments(live, item.content)
-    this.assertAntigravityWireBudget(live, '_session/steering', resolved.wire)
     if (fromWaiting && live.turn && !live.turn.ended && !live.turn.settledByWait) {
       this.emitWaitingTurnEnd(live, live.turn, this.now())
     }
@@ -17891,7 +17878,6 @@ export class SessionManager {
       if (quotedBlock) {
         wire = [...wire, quotedBlock]
       }
-      this.assertAntigravityWireBudget(live, 'session/prompt', wire)
       const entryId = turn.entryId
       const sent = (ref: string): void => {
         if (!entryId || live.thread.byId[entryId]?.kind !== 'user') return
@@ -23957,7 +23943,6 @@ export class SessionManager {
     const fromWaiting = live.thread.session.waitingBackground === true
     const wireContent = this.interSessionWireContent(batch)
     const resolved = await this.resolveAttachments(live, wireContent)
-    this.assertAntigravityWireBudget(live, '_session/steering', resolved.wire)
     if (!live.turn || live.turn.ended || !live.connection) return 'promptRequired'
     if (fromWaiting && !live.turn.settledByWait) {
       this.emitWaitingTurnEnd(live, live.turn, this.now())
@@ -26829,7 +26814,7 @@ export class SessionManager {
     if (this.fallbackSentDir) {
       const pendingDir = this.fallbackSentDir
       this.fallbackSentDir = null
-      void pendingDir.then((dir) => rm(dir, { recursive: true, force: true }).catch(() => {}))
+      void pendingDir.then((dir) => rm(dir, { recursive: true, force: true })).catch(() => {})
     }
     this.syncRunningSnapshot({ gracefulShutdown: true })
     this.stopRunningHeartbeat()

@@ -9,7 +9,7 @@ import type { AgentId, ConfigOption, StopReason, ThreadEntry } from '@shared/thr
 import { AcpConnection, inProcessTransport } from './acp/connection'
 import { agentOptionsFile, AgentOptionsStore } from './agent-options'
 import type { AgentManager } from './agents'
-import { antigravityPromptFrameBytes, Attachments, toArrayBuffer } from './attachments'
+import { Attachments, toArrayBuffer } from './attachments'
 import { CLAUDE_CODE } from './catalog'
 import { claudeSdkDriver } from './claude/driver'
 import type { SdkMessage } from './claude/sdk'
@@ -13841,40 +13841,7 @@ describe('antigravity 64 KiB inline prompt budget', () => {
     const claudeFrame = sentPrompts.at(-1)!.blocks as Array<{ type: string }>
     expect(claudeFrame.some((b) => b.type === 'resource')).toBe(true)
 
-    // 4. Exact final JSON-RPC frame boundary: 65,535 and 65,536 pass; 65,537 is rejected before send.
-    const agyAcpId = 'acp-1'
-    const overhead = antigravityPromptFrameBytes('session/prompt', agyAcpId, [
-      { type: 'text', text: '' },
-    ])
-    const makeExactText = (targetBytes: number) => 'a'.repeat(targetBytes - overhead)
-
-    const countBefore = sentPrompts.length
-    const text65535 = makeExactText(65_535)
-    expect(
-      antigravityPromptFrameBytes('session/prompt', agyAcpId, [{ type: 'text', text: text65535 }]),
-    ).toBe(65_535)
-    await sessions.prompt(agy.id, [{ type: 'text', text: text65535 }])
-    await waitIdle(agy.id)
-    expect(sentPrompts).toHaveLength(countBefore + 1)
-
-    const text65536 = makeExactText(65_536)
-    expect(
-      antigravityPromptFrameBytes('session/prompt', agyAcpId, [{ type: 'text', text: text65536 }]),
-    ).toBe(65_536)
-    await sessions.prompt(agy.id, [{ type: 'text', text: text65536 }])
-    await waitIdle(agy.id)
-    expect(sentPrompts).toHaveLength(countBefore + 2)
-
-    const text65537 = makeExactText(65_537)
-    expect(
-      antigravityPromptFrameBytes('session/prompt', agyAcpId, [{ type: 'text', text: text65537 }]),
-    ).toBe(65_537)
-    await sessions.prompt(agy.id, [{ type: 'text', text: text65537 }])
-    await waitIdle(agy.id)
-    // Must NOT have reached connection.prompt.
-    expect(sentPrompts).toHaveLength(countBefore + 2)
-
-    // 5. Historical resend (`sessions.retry` after transient prompt failure) >64 KiB degrades safely.
+    // 4. Historical resend (`sessions.retry` after transient prompt failure) >64 KiB degrades safely.
     const largePaste = Buffer.from('p'.repeat(70_000), 'utf8')
     const pasteAtt = await store.add(
       { bytes: toArrayBuffer(largePaste), mimeType: 'text/plain', name: 'history-paste.txt' },
@@ -13899,9 +13866,9 @@ describe('antigravity 64 KiB inline prompt budget', () => {
     await waitIdle(agy.id)
     expect(sentPrompts).toHaveLength(countBeforeRetry + 1)
     const resentFrame = sentPrompts.at(-1)!.blocks as Array<{ type: string; text?: string }>
-    expect(
-      antigravityPromptFrameBytes('session/prompt', agyAcpId, resentFrame as never),
-    ).toBeLessThanOrEqual(ANTIGRAVITY_PROMPT_WIRE_BYTES)
+    expect(Buffer.byteLength(JSON.stringify(resentFrame), 'utf8')).toBeLessThanOrEqual(
+      ANTIGRAVITY_PROMPT_WIRE_BYTES,
+    )
     expect(resentFrame.some((b) => b.type === 'resource_link')).toBe(true)
   })
 })
