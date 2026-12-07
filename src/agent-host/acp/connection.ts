@@ -788,7 +788,7 @@ export class AcpConnection implements AgentConnection {
                 cwd,
                 autoMode,
                 allowed: this.autoAllowed.get(ctx.params.sessionId),
-                sessionGrants: agyGrants,
+                sessionGrants: approvalManaged ? undefined : agyGrants,
                 userAskRules: agyAskRules,
                 agentHome: this.hooks.home,
                 agyAppDataDir: this.agyAppDataDirs.get(rootId),

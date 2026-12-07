@@ -6813,6 +6813,10 @@ export class AgentHost {
     const { agents, sessions, projects, artifacts, routines, memory } = this
     return {
       'agents.list': () => agents.list(),
+      'approval.listSessionGrants': () => this.approvalEngine.grants.list(),
+      'approval.revokeSessionGrant': ({ grantId }) => this.approvalEngine.grants.revoke(grantId),
+      'approval.revokeSessionGrants': ({ sessionId }) =>
+        this.approvalEngine.grants.revokeTree(sessionId),
       'agents.check': ({ agentId }) => agents.check(agentId),
       'agents.reloadEnvironment': async () => {
         const result = await agents.reloadEnvironment()

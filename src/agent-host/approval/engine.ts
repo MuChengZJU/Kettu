@@ -10,6 +10,7 @@ import { redactSecrets, type ApprovalAuditLog } from './audit'
 import { formatApprovalExplanation } from './explainer'
 import type { ApprovalFacts } from './facts'
 import type { SafeTempContext } from './redlines'
+import { SessionGrants } from './session-grants'
 import { RuleEngine, type AdapterCandidate, type EffectiveCeiling } from './rules'
 
 /** Reserved Step 3 interface for JEV fast judge -> LLM judge -> human, plus shadow mode. */
@@ -76,6 +77,7 @@ export type EngineEvaluation =
     }
 
 export interface EngineEvaluateInput {
+  readonly sessionGrant?: () => boolean
   readonly requestId: string
   readonly hostId: string
   readonly interactive: boolean
@@ -180,6 +182,7 @@ function computeDedupeKey(
 }
 
 export class ApprovalEngine {
+  readonly grants = new SessionGrants()
   readonly rules: RuleEngine
   readonly audit: ApprovalAuditLog
   private decisionProvider: DecisionProvider | null
@@ -203,7 +206,9 @@ export class ApprovalEngine {
   }
 
   updateSettings(next: ApprovalSettings): number {
-    return this.rules.updateConfig(next)
+    const version = this.rules.updateConfig(next)
+    this.grants.clear()
+    return version
   }
 
   setDecisionProvider(provider: DecisionProvider | null): void {
@@ -227,6 +232,7 @@ export class ApprovalEngine {
       adapterCandidate: input.adapterCandidate,
       agyUserAskRules: input.agyUserAskRules,
       allowOnceOptionId: allowOnceId,
+      sessionGrant: input.sessionGrant,
       hardDenyPatterns: input.hardDenyPatterns,
     })
 

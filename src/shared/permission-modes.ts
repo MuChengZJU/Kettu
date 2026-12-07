@@ -18,6 +18,7 @@ import {
 } from './thread'
 
 /** Kettu-synthesized option id for session-scoped "Always allow in this session". */
+export const KETTU_ALLOW_FINE_SESSION_OPTION_ID = '__kettu_allow_session_scoped__'
 export const KETTU_ALLOW_SESSION_OPTION_ID = '__kettu_allow_session__'
 
 /** Cross-harness workflow permission tiers ordered narrow to wide (matching ModeRank 1..4). */

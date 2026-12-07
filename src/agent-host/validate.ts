@@ -2334,6 +2334,13 @@ export function createValidators(platform: Platform): Validators {
   }
 
   return {
+    'approval.listSessionGrants': () => ({}),
+    'approval.revokeSessionGrant': (params) => ({
+      grantId: string(fields(params), 'grantId', ID_CHARS),
+    }),
+    'approval.revokeSessionGrants': (params) => ({
+      sessionId: string(fields(params), 'sessionId', ID_CHARS),
+    }),
     'agents.list': none,
     'agents.check': (params) => {
       const o = params === undefined || params === null ? {} : fields(params)

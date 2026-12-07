@@ -9,6 +9,8 @@ import {
 import type { DeviceAccessAnswer, DeviceAccessDecision } from '@shared/device-agent'
 import type { ApprovalAuditLog } from './approval/audit'
 import { summarizeApprovalTarget, type ApprovalEngine } from './approval/engine'
+import { deriveGrant, type GrantCandidate } from './approval/session-grants'
+import { SESSION_ALLOW_OPTION_ID } from './acp/agy-auto-policy'
 import { deepFreeze, type ApprovalFacts } from './approval/facts'
 import type {
   GenUiAnswer,
@@ -66,6 +68,7 @@ import {
   captureTaskPermissionFromConfig,
   effectiveModeOf,
   isReadOnlyPermissionMode,
+  KETTU_ALLOW_FINE_SESSION_OPTION_ID,
   KETTU_ALLOW_SESSION_OPTION_ID,
   modeOptionIdFor,
   resolveInheritedParentMode,
@@ -1226,6 +1229,7 @@ interface PendingRequest {
   auditId: string | null
   /** Immutable approval facts captured at protocol decode time (if any). */
   facts: ApprovalFacts | null
+  fineGrant?: { candidate: GrantCandidate; onceId: string }
   canSettle?: () => boolean
   answer(answer: PermissionAnswer): void
 }
@@ -8751,7 +8755,7 @@ export class SessionManager {
       approvalMeta: () => ({
         agentId: record.agentId,
         origin: record.origin,
-        rootSessionId: live.record.parentId ?? live.id,
+        rootSessionId: this.rootLiveOf(live).id,
         cwd: workDir(record),
       }),
       hasPermissionPlugins: () =>
@@ -21553,6 +21557,7 @@ export class SessionManager {
       policyVersion: number
     } | null = null
 
+    let grant: GrantCandidate | null = null
     let canSettle: (() => boolean) | undefined
     if (!isInteractive && this.deps.approvalEngine && this.isApprovalManaged(live.record.agentId)) {
       const rootLive = this.rootLiveOf(live)
@@ -21599,15 +21604,38 @@ export class SessionManager {
           : live.record.origin === 'task'
             ? 'task'
             : 'routine'
+      const engine = this.deps.approvalEngine
+      const policyVersion = engine.getPolicyVersion()
+      const revision = engine.grants.revision
+      const chain = this.approvalChain(live)
+      const directories = sessionWorkspace(live.record, this.deps.platform).extraRoots
+      if (!isInteractive && !request.nonBlocking && chain.at(-1)?.record.origin !== 'subagent') {
+        grant = await deriveGrant(
+          request.facts!,
+          {
+            sessionId: live.id,
+            hostId: this.deps.hostId ?? 'local',
+            origin: live.record.origin,
+            botId: live.record.bot?.botId ?? null,
+            ancestors: chain.slice(1).map((parent) => parent.id),
+          },
+          workDir(live.record),
+          directories,
+          policyVersion,
+        )
+      }
+      if (policyVersion !== engine.getPolicyVersion() || signal.aborted) return 'cancelled'
       const evaluation = await this.deps.approvalEngine.evaluate({
         requestId,
         hostId: this.deps.hostId ?? 'local',
         interactive: false,
+        sessionGrant: () => grant !== null && engine.grants.match(grant),
         headless: this.autoFixSessions.has(live.id),
         facts: request.facts!,
         options: request.options,
         ceiling: {
           mode: effectiveMode,
+          additionalDirectories: directories,
           scopeActive: anyScopeActive,
           withinScope: scopeAllowed,
           ...(anyScopeActive ? { scopeBy } : {}),
@@ -21623,6 +21651,7 @@ export class SessionManager {
       })
       canSettle = () =>
         evaluation.kind !== 'passthrough_interactive' &&
+        revision === engine.grants.revision &&
         !signal.aborted &&
         !live.closing &&
         !live.turn?.cancelRequested &&
@@ -21793,7 +21822,17 @@ export class SessionManager {
     const risky = computedRisk !== 'safe'
     const manualOnce = approvalAsk?.manualOnce === true
     const effectiveReason = approvalAsk?.explanation ?? request.reason
-    const baseOptions = approvalAsk ? approvalAsk.filteredOptions : request.options
+    const baseOptions = approvalAsk
+      ? approvalAsk.filteredOptions.filter(
+          (option) =>
+            option.kind !== 'allow_always' &&
+            ![
+              KETTU_ALLOW_SESSION_OPTION_ID,
+              KETTU_ALLOW_FINE_SESSION_OPTION_ID,
+              SESSION_ALLOW_OPTION_ID,
+            ].includes(option.id),
+        )
+      : request.options
     const isPlainToolRequest =
       !request.questions &&
       plan === null &&
@@ -21801,7 +21840,7 @@ export class SessionManager {
       !request.nonBlocking &&
       !(asked?.kind === 'tool' && asked.question !== undefined)
     const sessionAllowAction =
-      manualOnce || approvalAsk?.allowSessionOption === false
+      manualOnce || approvalAsk !== null
         ? null
         : resolveSessionAlwaysAllowAction({
             agentId: live.record.agentId,
@@ -21820,7 +21859,21 @@ export class SessionManager {
     const allowOnceForSession = sessionAllowAction
       ? (baseOptions.find((option) => option.kind === 'allow_once') ?? null)
       : null
+    const fineOnce =
+      grant && approvalAsk?.allowSessionOption && !manualOnce && isPlainToolRequest
+        ? baseOptions.find((option) => option.kind === 'allow_once')
+        : null
     let options = baseOptions
+    if (fineOnce && grant)
+      options = [
+        ...options,
+        {
+          id: KETTU_ALLOW_FINE_SESSION_OPTION_ID,
+          kind: 'allow_always',
+          name: t('permission.allowSession'),
+          description: grant.label,
+        },
+      ]
     if (sessionAllowAction && allowOnceForSession) {
       const modeChoiceName =
         sessionAllowAction.kind === 'mode'
@@ -21913,6 +21966,7 @@ export class SessionManager {
         redlineCode,
         auditId: pendingAuditId,
         facts: request.facts ?? null,
+        ...(grant && fineOnce ? { fineGrant: { candidate: grant, onceId: fineOnce.id } } : {}),
         canSettle,
         answer: (answer) => {
           signal.removeEventListener('abort', onAbort)
@@ -22226,33 +22280,40 @@ export class SessionManager {
     }
   }
 
-  private rootLiveOf(live: Live): Live {
+  private approvalChain(live: Live): Live[] {
+    const chain = [live]
     let current = live
-    const seen = new Set<string>([current.id])
     while (current.record.origin === 'subagent' && current.record.parentId !== null) {
-      if (seen.has(current.record.parentId)) break
-      seen.add(current.record.parentId)
       const parent = this.live.get(current.record.parentId)
-      if (!parent) break
+      if (!parent || chain.includes(parent)) break
+      chain.push(parent)
       current = parent
     }
-    return current
+    return chain
+  }
+
+  private rootLiveOf(live: Live): Live {
+    return this.approvalChain(live).at(-1)!
   }
 
   private effectiveCeilingMode(live: Live, rootLive: Live): string | null {
     const own = this.currentSessionMode(live)
-    const root = rootLive === live ? own : this.currentSessionMode(rootLive)
+    if (rootLive.record.origin === 'subagent') return 'read-only'
     const isReadOnly = (m: string | null): boolean =>
       m !== null &&
       (m.toLowerCase() === 'plan' ||
         m.toLowerCase() === 'read-only' ||
         m.toLowerCase() === 'readonly')
-    if (isReadOnly(root)) return root
+    for (const node of this.approvalChain(live)) {
+      const mode = this.currentSessionMode(node)
+      if (isReadOnly(mode)) return mode
+    }
     return own
   }
 
   private hasReadOnlyStartedModeHold(live: Live, rootLive: Live): boolean {
-    const holds = [live.startedMode, rootLive === live ? null : rootLive.startedMode]
+    if (rootLive.record.origin === 'subagent') return true
+    const holds = this.approvalChain(live).map((node) => node.startedMode)
     return holds.some((hold) => {
       if (!hold) return false
       if (hold.ceiling === 1 || hold.starter === 1) return true
@@ -22271,6 +22332,8 @@ export class SessionManager {
     option: PermissionOption,
   ): void {
     const isAllow = option.kind === 'allow_once' || option.kind === 'allow_always'
+    if (option.id === KETTU_ALLOW_FINE_SESSION_OPTION_ID && actor !== 'user' && actor !== 'relay')
+      throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
     if (isAllow && (!pending.allowedActors.includes(actor) || pending.canSettle?.() === false)) {
       throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
     }
@@ -22388,7 +22451,17 @@ export class SessionManager {
         ...(device ? { device } : {}),
         ...(relayed ? { relayed: { plugin: relayed.plugin, from: relayed.from } } : {}),
       }
-      if (optionId === KETTU_ALLOW_SESSION_OPTION_ID && pending.sessionAllow) {
+      if (optionId === KETTU_ALLOW_FINE_SESSION_OPTION_ID) {
+        if (
+          !pending.fineGrant ||
+          !pending.canSettle?.() ||
+          !this.deps.approvalEngine ||
+          !this.deps.approvalEngine.audit.isHealthy()
+        )
+          throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+        this.deps.approvalEngine.grants.grant(pending.fineGrant.candidate)
+        given = { optionId: pending.fineGrant.onceId }
+      } else if (optionId === KETTU_ALLOW_SESSION_OPTION_ID && pending.sessionAllow) {
         sessionAllow = pending.sessionAllow
         given = { optionId: pending.sessionAllow.allowOnceId }
       } else {
@@ -22672,6 +22745,8 @@ export class SessionManager {
       if (!isValueOf(option, value)) {
         throw invalidParams(t('session.notAChoice', { value: String(value), option: option.name }))
       }
+      if ((option.category === 'mode' || option.id === 'mode') && option.value !== value)
+        this.deps.approvalEngine?.grants.revokeTree(live.id)
       if (option.idleOnly && (live.turn || (status !== 'ready' && status !== 'closed'))) {
         throw new HostError('busy', t('session.configBetweenTurns', { option: option.name }))
       }
@@ -26151,6 +26226,7 @@ export class SessionManager {
   }
 
   async close(sessionId: string): Promise<void> {
+    this.deps.approvalEngine?.grants.revokeTree(sessionId)
     const record = this.recordOf(sessionId)
     if (record.origin === 'subagent') {
       throw new HostError('restricted', t('session.subagent.closesWithParent'))
@@ -26331,6 +26407,7 @@ export class SessionManager {
   }
 
   private forget(sessionId: string, portIds?: readonly string[]): void {
+    this.deps.approvalEngine?.grants.revokeTree(sessionId)
     this.endSide([sessionId], true)
     void this.discardHeldUnqueued(sessionId)
     const record = this.live.get(sessionId)?.record ?? this.records.get(sessionId)

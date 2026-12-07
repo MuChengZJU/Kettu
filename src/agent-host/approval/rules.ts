@@ -43,6 +43,7 @@ export interface EffectiveCeiling {
 }
 
 export interface RuleEvalContext {
+  readonly sessionGrant?: () => boolean
   readonly ceiling: EffectiveCeiling
   readonly safeTemp: SafeTempContext
   readonly adapterCandidate?: AdapterCandidate
@@ -872,6 +873,13 @@ export class RuleEngine {
       }
     }
 
+    if (ctx.sessionGrant?.())
+      return {
+        kind: 'l1_allow',
+        ruleId: 'session:grant',
+        summaryNote: 'Session grant',
+        policyVersion,
+      }
     // Stage 5: L1 Deterministic Allowlist (only when facts are complete)
     if (facts.completeness === 'complete') {
       if (
