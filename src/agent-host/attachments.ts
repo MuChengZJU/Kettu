@@ -708,6 +708,20 @@ export function serializedPromptBlockBytes(block: PromptBlock): number {
   return Buffer.byteLength(JSON.stringify(block), 'utf8') + 1
 }
 
+/** Exact UTF-8 JSON-RPC line size (including trailing newline) for Antigravity `prompt` / `steering`. */
+export function antigravityPromptFrameBytes(
+  method: 'session/prompt' | '_session/steering',
+  sessionId: string,
+  prompt: readonly PromptBlock[],
+): number {
+  return (
+    Buffer.byteLength(
+      JSON.stringify({ jsonrpc: '2.0', id: 999_999, method, params: { sessionId, prompt } }),
+      'utf8',
+    ) + 1
+  )
+}
+
 /** Readable hint injected into the agent prompt when an attachment is degraded to a link. */
 export function linkedAttachmentNotice(params: {
   name: string
