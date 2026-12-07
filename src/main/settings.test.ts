@@ -2425,6 +2425,7 @@ describe('legacy Antigravity plan limits off-list setting', () => {
       sidebar: 'today',
       limits: 'used',
       tokenUnit: 'locale',
+      hideGoogleClaudeGptLimits: false,
     })
     expect('antigravityLimitsOff' in loaded.get().usage).toBe(false)
     expect('antigravityLimitsOff' in hostSettings(loaded.get(), 'en').usage).toBe(false)
@@ -2441,6 +2442,7 @@ describe('legacy Antigravity plan limits off-list setting', () => {
       sidebar: 'today',
       limits: 'used',
       tokenUnit: 'locale',
+      hideGoogleClaudeGptLimits: false,
     })
     expect('antigravityLimitsOff' in merged.usage).toBe(false)
   })
@@ -2737,6 +2739,7 @@ describe('usage.tokenUnit setting (#3482)', () => {
       sidebar: 'cost',
       limits: 'used',
       tokenUnit: 'locale',
+      hideGoogleClaudeGptLimits: false,
     })
 
     for (const unit of TOKEN_UNITS) {
@@ -2774,10 +2777,35 @@ describe('usage.tokenUnit setting (#3482)', () => {
       sidebar: 'today',
       limits: 'used',
       tokenUnit: 'kmb',
+      hideGoogleClaudeGptLimits: false,
     })
 
     for (const bad of ['auto', 'metric', '', 1, null, []]) {
       expect(() => validateSettingsPatch({ usage: { tokenUnit: bad } })).toThrow()
+    }
+  })
+
+  it('defaults hideGoogleClaudeGptLimits to false, validates boolean patches, and keeps it client-scoped', async () => {
+    expect((await SettingsStore.load(dir)).get().usage.hideGoogleClaudeGptLimits).toBe(false)
+
+    const patch = validateSettingsPatch({ usage: { hideGoogleClaudeGptLimits: true } })
+    expect(patch).toEqual({ usage: { hideGoogleClaudeGptLimits: true } })
+    expect(mergeSettings(DEFAULT_SETTINGS, patch).usage.hideGoogleClaudeGptLimits).toBe(true)
+
+    const store = await SettingsStore.load(dir)
+    store.update({ usage: { hideGoogleClaudeGptLimits: true } })
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().usage.hideGoogleClaudeGptLimits).toBe(true)
+
+    expect('hideGoogleClaudeGptLimits' in hostSettingsPart(store.get()).usage).toBe(false)
+    expect(
+      splitSettingsPatch({ usage: { fromComputer: true, hideGoogleClaudeGptLimits: true } }),
+    ).toEqual({
+      host: { usage: { fromComputer: true } },
+      client: { usage: { hideGoogleClaudeGptLimits: true } },
+    })
+    for (const bad of ['yes', 1, null, {}]) {
+      expect(() => validateSettingsPatch({ usage: { hideGoogleClaudeGptLimits: bad } })).toThrow()
     }
   })
 })

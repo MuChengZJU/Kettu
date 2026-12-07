@@ -10,7 +10,7 @@ import { Icon, Popover } from '@renderer/components/affect/app-shell'
 import { LimitViewSwitch } from '@renderer/components/plan-limit-view'
 import { PlanRings } from '@renderer/components/plan-rings'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
-import { useLimitView } from '@renderer/hooks/use-limit-view'
+import { useHideGoogleClaudeGptLimits, useLimitView } from '@renderer/hooks/use-limit-view'
 import { balanceLabel, planBalance, windowShort } from '@renderer/lib/format'
 import { botHost, errorMessage } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
@@ -127,15 +127,16 @@ function useAccountsWithLimits(): AccountAgent[] {
   const shown = useShownHostAgents()
   const readings = usePlanReadings()
   const activeHost = useActiveHostId()
+  const hideGoogleClaudeGptLimits = useHideGoogleClaudeGptLimits()
   return useMemo(() => {
-    const withLimits = accountAgents(shown, readings).filter(
+    const withLimits = accountAgents(shown, readings, { hideGoogleClaudeGptLimits }).filter(
       (a) =>
         a.limits.length > 0 ||
         (a.agent.balances?.length ?? 0) > 0 ||
         (a.agent.providers?.some((p) => (p.usage?.limits.length ?? 0) > 0) ?? false),
     )
     return focusUnidentifiedAccounts(withLimits, activeHost)
-  }, [shown, readings, activeHost])
+  }, [shown, readings, activeHost, hideGoogleClaudeGptLimits])
 }
 
 /** The agent of the focused session, Bot chat, or New session's choice, and whether the view targets one. */

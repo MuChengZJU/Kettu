@@ -7,7 +7,7 @@ import { strongestSignal } from '@renderer/features/routines/model'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { dayOf } from '@renderer/features/usage/model'
-import { useLimitView } from '@renderer/hooks/use-limit-view'
+import { useHideGoogleClaudeGptLimits, useLimitView } from '@renderer/hooks/use-limit-view'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
 import { exactCount, limitLabel, tokens } from '@renderer/lib/format'
 import { LIMIT_TEXT, limitLevel, limitPercent } from '@renderer/lib/plan-limit'
@@ -104,8 +104,11 @@ export function TodayCost() {
 export function TightestLimit() {
   const { t } = useTranslation('usage')
   const view = useLimitView()
+  const hideGoogleClaudeGptLimits = useHideGoogleClaudeGptLimits()
   const activeHost = useActiveHostId()
-  const accounts = accountAgents(useShownHostAgents(), usePlanReadings())
+  const accounts = accountAgents(useShownHostAgents(), usePlanReadings(), {
+    hideGoogleClaudeGptLimits,
+  })
   const tightest = tightestAccountOf(accounts, useNow(), activeHost)
   if (!tightest) return null
   const {

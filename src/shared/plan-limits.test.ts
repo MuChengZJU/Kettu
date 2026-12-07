@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentStatus, PlanLimit } from './agent-host'
-import { holdingLimit, limitsForModel, modelOptionForValue } from './plan-limits'
+import {
+  filterDisplayedPlanLimits,
+  holdingLimit,
+  isGoogleClaudeOrGptLimit,
+  limitsForModel,
+  modelOptionForValue,
+} from './plan-limits'
 import { reachedLimit, sessionModel, tightestLimit } from './session-groups'
 import type { ConfigOption } from './thread'
 
@@ -355,5 +361,49 @@ describe('limitsForModel and holdingLimit for Antigravity model pools (#3377)', 
       'five_hour_gemini_models',
     ])
     expect(holdingLimit(ANTIGRAVITY_LIMITS, parenthesized, NOW)).toBeNull()
+  })
+
+  it('filters Claude & GPT pools only for Antigravity/Gemini display while preserving raw holdingLimit gating', () => {
+    const claudeGpt = makeLimit(
+      'seven_day_claude_and_gpt_models',
+      'Weekly · Claude and GPT models',
+      100,
+      { state: 'reached' },
+    )
+    const geminiPool = makeLimit('seven_day_gemini_models', 'Weekly · Gemini Models', 20)
+    const generalPool = makeLimit('seven_day', 'Weekly', 35)
+    const mixedPool = makeLimit('seven_day_gemini_and_claude', 'Weekly · Gemini and Claude', 40)
+    const all = [claudeGpt, geminiPool, generalPool, mixedPool]
+
+    expect(isGoogleClaudeOrGptLimit('antigravity', claudeGpt)).toBe(true)
+    expect(isGoogleClaudeOrGptLimit('gemini', claudeGpt)).toBe(true)
+    expect(isGoogleClaudeOrGptLimit('antigravity', geminiPool)).toBe(false)
+    expect(isGoogleClaudeOrGptLimit('antigravity', generalPool)).toBe(false)
+    expect(isGoogleClaudeOrGptLimit('antigravity', mixedPool)).toBe(false)
+    expect(isGoogleClaudeOrGptLimit('claude-code', claudeGpt)).toBe(false)
+    expect(isGoogleClaudeOrGptLimit('codex', claudeGpt)).toBe(false)
+    expect(isGoogleClaudeOrGptLimit('opencode', claudeGpt)).toBe(false)
+
+    // Toggle off keeps everything.
+    expect(
+      filterDisplayedPlanLimits(all, { harnessId: 'antigravity', hideGoogleClaudeGpt: false }),
+    ).toHaveLength(4)
+
+    // Toggle on hides only Claude & GPT pool on Antigravity / Gemini.
+    expect(
+      filterDisplayedPlanLimits(all, { harnessId: 'antigravity', hideGoogleClaudeGpt: true }).map(
+        (l) => l.window,
+      ),
+    ).toEqual(['seven_day_gemini_models', 'seven_day', 'seven_day_gemini_and_claude'])
+
+    // Other harnesses are never filtered.
+    expect(
+      filterDisplayedPlanLimits(all, { harnessId: 'claude-code', hideGoogleClaudeGpt: true }),
+    ).toHaveLength(4)
+
+    // Underlying model limit gating on raw limits still triggers reached: true for Claude models.
+    const held = holdingLimit(all, modelOption('claude-sonnet-4-6'), NOW)
+    expect(held?.reached).toBe(true)
+    expect(held?.limit.window).toBe('seven_day_claude_and_gpt_models')
   })
 })

@@ -361,4 +361,38 @@ describe('plan-readings multi-host account identity and compact focus', () => {
     expect(planReset(NOW + 48 * HOUR, NOW)).toBeTruthy()
     expect(planResetShort(NOW + 2 * HOUR, NOW)).toBeTruthy()
   })
+
+  it('excludes hidden Antigravity Claude & GPT pools from accountAgents and tightestAccountOf', () => {
+    const hosts: HostAgentList[] = [
+      {
+        hostId: null,
+        agents: [
+          makeAntigravity({}, [
+            makeLimit({
+              window: 'seven_day_claude_and_gpt_models',
+              label: 'Weekly · Claude and GPT models',
+              usedPercent: 100,
+              state: 'reached',
+            }),
+            makeLimit({
+              window: 'seven_day_gemini_models',
+              label: 'Weekly · Gemini Models',
+              usedPercent: 25,
+              state: 'ok',
+            }),
+          ]),
+        ],
+      },
+    ]
+
+    const readings = newestReadings(hosts)
+    const shownAll = accountAgents(hosts, readings, { hideGoogleClaudeGptLimits: false })
+    expect(tightestAccountOf(shownAll, NOW, null)?.limit.window).toBe(
+      'seven_day_claude_and_gpt_models',
+    )
+
+    const filtered = accountAgents(hosts, readings, { hideGoogleClaudeGptLimits: true })
+    expect(filtered[0]!.limits.map((l) => l.window)).toEqual(['seven_day_gemini_models'])
+    expect(tightestAccountOf(filtered, NOW, null)?.limit.window).toBe('seven_day_gemini_models')
+  })
 })

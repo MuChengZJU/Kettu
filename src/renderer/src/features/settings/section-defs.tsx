@@ -213,6 +213,7 @@ import {
   LogRow,
   SidebarEnd,
   SyncLogs,
+  HideGoogleClaudeGptLimits,
   TokenUnitChoice,
 } from './usage-section'
 import { BrowserNameField, ForgetHost, OtherWebHosts, WebHostRow } from './web-host-section'
@@ -790,6 +791,12 @@ export function useUsageSection(): SectionDef {
       setting: 'usage.token-unit',
       group: display,
       render: () => <TokenUnitChoice />,
+    },
+    {
+      id: 'hide-google-claude-gpt-limits',
+      setting: 'usage.hide-google-claude-gpt-limits',
+      group: display,
+      render: () => <HideGoogleClaudeGptLimits />,
     },
     {
       id: 'clear-record',
