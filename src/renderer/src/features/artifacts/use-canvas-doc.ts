@@ -7,6 +7,7 @@ import {
   type CanvasOp,
 } from '@shared/canvas-doc'
 import { artifactHost, host } from '@renderer/lib/host'
+import { randomId } from '@renderer/lib/random-id'
 import { onArtifactEvent } from '@renderer/stores/artifacts'
 import { useArtifactHostConnected } from './artifact-host'
 
@@ -103,7 +104,7 @@ export function inverseOps(doc: CanvasDoc, ops: readonly CanvasOp[]): CanvasOp[]
  */
 export function useCanvasDoc(id: string, enabled: boolean) {
   const connected = useArtifactHostConnected(id)
-  const client = useMemo(() => `c${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`, [])
+  const client = useMemo(() => `c${randomId().replace(/-/g, '').slice(0, 20)}`, [])
   const [state, setState] = useState<CanvasState | null>(null)
   const confirmed = useRef<CanvasDoc | null>(null)
   const sent = useRef<Sent[]>([])
