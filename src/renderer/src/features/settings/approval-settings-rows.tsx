@@ -88,9 +88,9 @@ export function ApprovalHarnessesRow({ text, disabled }: { text: ReactNode; disa
   }
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex min-w-0 flex-col gap-2">
       <BlockLine text={text}>
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex min-w-0 flex-wrap gap-1.5">
           {MANAGED_APPROVAL_HARNESSES.map((harness) => {
             const active = selected.includes(harness)
             return (
@@ -98,6 +98,7 @@ export function ApprovalHarnessesRow({ text, disabled }: { text: ReactNode; disa
                 key={harness}
                 size="sm"
                 variant={active ? 'primary' : 'secondary'}
+                aria-pressed={active}
                 disabled={disabled}
                 onClick={() => toggle(harness)}
               >
@@ -140,11 +141,14 @@ export function ApprovalListField({
   }
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex min-w-0 flex-col gap-2">
       <BlockLine text={text} />
       <SetInput
+        className="k-input--full"
         value={draft ?? shown}
         placeholder={placeholder}
+        autoComplete="off"
+        spellCheck={false}
         disabled={disabled}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
@@ -186,11 +190,14 @@ export function ApprovalTemplateField({
   }
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex min-w-0 flex-col gap-2">
       <BlockLine text={text} />
       <SetInput
+        className="k-input--full"
         value={draft ?? value}
         placeholder={placeholder}
+        autoComplete="off"
+        spellCheck={false}
         disabled={disabled}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}

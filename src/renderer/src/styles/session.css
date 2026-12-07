@@ -833,6 +833,7 @@
 }
 .ks-tool-note {
   color: var(--thread-muted);
+  white-space: nowrap;
 }
 .ks-tool-add {
   color: var(--thread-add);
@@ -1757,6 +1758,55 @@
 .ks-permission .ui-prc__why {
   margin: 6px 14px 0 52px !important;
 }
+/* A redline answers once and never again: the seal says so over the reason, in the danger tint,
+   and wraps rather than clips on a narrow card. */
+.ks-permission__seal {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 4px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 20px;
+  padding: 1px 8px 1px 5px;
+  border-radius: 5px;
+  background: var(--danger-tint);
+  box-shadow: inset 0 0 0 var(--hairline) var(--danger-border);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--danger);
+}
+.ks-permission__seal > svg {
+  flex: none;
+  margin-top: 3px;
+}
+/* The shadow reviewer's advice is a footnote to the reason, not a second warning: a dot in the
+   verdict's color and the words in the card's muted ink. */
+.ks-permission__shadow {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ui-prc-muted);
+}
+.ks-permission__shadow-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--thread-faint);
+}
+.ks-permission__shadow[data-verdict='allow'] > .ks-permission__shadow-dot {
+  background: var(--success);
+}
+.ks-permission__shadow[data-verdict='deny'] > .ks-permission__shadow-dot {
+  background: var(--danger);
+}
+.ks-permission__shadow[data-verdict='ask'] > .ks-permission__shadow-dot {
+  background: var(--warning);
+}
 .ks-permission .ui-prc__preview {
   margin-top: 10px;
   padding: 8px 8px 6px;
@@ -1810,8 +1860,21 @@
   background: var(--danger-tint);
 }
 .ks-thread .ui-prc.ks-permission .ks-permission__always {
+  min-width: 0;
+  max-width: 100%;
   padding-right: 12px;
   color: var(--ui-prc-ok-fg);
+}
+.ks-permission__always > svg {
+  flex: none;
+}
+/* A persistent rule names its command or server, which can run long: it ends in an ellipsis, and
+   the button's title holds the whole of it. */
+.ks-permission__always-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .ks-thread .ui-prc.ks-permission .ks-permission__always:hover {
   background: var(--success-tint);
@@ -4492,12 +4555,14 @@
   max-height: min(9rem, 20dvh);
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 .ks-comments__toggle {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 4px;
+  min-height: 24px;
+  padding: 2px 6px 2px 4px;
   margin-left: -4px;
   border-radius: 6px;
   font-size: 12px;
@@ -4517,14 +4582,17 @@
 }
 .ks-comments-pill-wrap {
   display: flex;
+  min-width: 0;
   margin: -2px 0 6px;
 }
 .ks-comments-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   height: 28px;
-  padding: 0 10px;
+  padding: 0 12px 0 9px;
   border-radius: 999px;
   background: var(--ui-ccc-wash);
   box-shadow: inset 0 0 0 0.5px var(--ui-ccc-line);
@@ -4532,14 +4600,27 @@
   color: var(--thread-muted);
   transition:
     background-color var(--duration-fast),
-    color var(--duration-fast);
+    box-shadow var(--duration-fast),
+    color var(--duration-fast),
+    transform var(--duration-fast);
+}
+.ks-comments-pill > svg {
+  flex: none;
+}
+.ks-comments-pill > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .ks-comments-pill:hover {
   background: var(--bg-selected);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
   color: var(--thread-text);
 }
 .ks-comments-pill:active {
   background: var(--bg-selected);
+  transform: scale(0.98);
 }
 .ks-comments-pill:focus-visible {
   outline: 1.5px solid var(--focus-ring-color);
@@ -4547,8 +4628,13 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .ks-comments__toggle,
-  .ks-comments-pill {
+  .ks-comments-pill,
+  .ks-comments__row,
+  .ks-comments__remove {
     transition: none;
+  }
+  .ks-comments-pill:active {
+    transform: none;
   }
 }
 .ks-comments__row {
@@ -4558,6 +4644,7 @@
   gap: 8px;
   padding: 6px 4px 6px 8px;
   border-radius: 8px;
+  transition: background-color var(--duration-fast);
 }
 /* The list's ground is already the hover gray, so a row takes the highlighted menu item's fill,
    which still reads on it in the dark theme. */
@@ -4620,10 +4707,53 @@
 }
 .ks-comments__remove {
   opacity: 0;
+  transition: opacity var(--duration-fast);
 }
 .ks-comments__row:hover .ks-comments__remove,
 .ks-comments__row:has(:focus-visible) .ks-comments__remove {
   opacity: 1;
+}
+/* A touch screen has no hover to reveal x, so it stays in view. */
+@media (hover: none) {
+  .ks-comments__remove {
+    opacity: 1;
+  }
+}
+
+/* A state of the place on the composer's tray, as a quiet tag that keeps to one line. */
+.ks-place-tag {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  height: 20px;
+  padding: 0 8px 0 7px;
+  border-radius: 999px;
+  background: var(--warning-tint);
+  box-shadow: inset 0 0 0 var(--hairline) var(--border-subtle);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--warning);
+  white-space: nowrap;
+}
+.ks-place-tag > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ks-place-tag__dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.ks-place-tag:focus-visible {
+  outline: 1.5px solid var(--focus-ring-color);
+  outline-offset: 1px;
 }
 
 /* A turn's changes: a quiet sunken container with ghost secondary actions and a restrained primary

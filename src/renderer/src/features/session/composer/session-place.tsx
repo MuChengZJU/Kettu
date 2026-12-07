@@ -111,12 +111,9 @@ export function SessionPlace({
       </Tooltip>
       {isFullAccess ? (
         <Tooltip>
-          <TooltipTrigger
-            render={
-              <span className="inline-flex shrink-0 items-center rounded border border-warning/30 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium text-warning" />
-            }
-          >
-            {t('place.fullModeTag')}
+          <TooltipTrigger render={<span className="ks-place-tag" tabIndex={0} />}>
+            <span aria-hidden className="ks-place-tag__dot" />
+            <span>{t('place.fullModeTag')}</span>
           </TooltipTrigger>
           <TooltipContent>{t('place.fullModeHint')}</TooltipContent>
         </Tooltip>

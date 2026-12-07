@@ -1,5 +1,6 @@
 import { useMemo, useRef, type ReactNode, type Ref } from 'react'
 import {
+  Alert02Icon,
   Cancel01Icon,
   File01Icon,
   FileEditIcon,
@@ -380,24 +381,31 @@ export function PermissionEntry({
 
   const manualOnce = permission?.manualOnce === true
   const rawReason = permission?.reason ?? entry.description
+  const shadowVerdict = permission?.shadowHint
+    ? permission.shadowHint.injectionSuspected
+      ? 'ask'
+      : permission.shadowHint.verdict
+    : null
   const reasonContent = manualOnce ? (
-    <span className="flex flex-col gap-1">
-      <span className="inline-flex w-fit items-center rounded border border-danger/30 bg-danger/10 px-1.5 py-0.5 text-[11px] font-medium text-danger">
-        {t('permission.answer.redlineSeal')}
+    <span className="flex flex-col gap-1.5">
+      <span className="ks-permission__seal">
+        <Icon icon={Alert02Icon} size={12} />
+        <span>{t('permission.answer.redlineSeal')}</span>
       </span>
       {rawReason ? <span>{rawReason}</span> : null}
     </span>
-  ) : permission?.shadowHint ? (
-    <span className="flex flex-col gap-1">
-      {rawReason}
-      <span className="text-xs text-muted-foreground">
-        {t('permission.answer.shadowHint', {
-          tier: permission.shadowHint.tier === 'tier1' ? 1 : 2,
-          verdict: t(
-            `permission.answer.shadowVerdict.${permission.shadowHint.injectionSuspected ? 'ask' : permission.shadowHint.verdict}`,
-          ),
-          confidence: Math.round(permission.shadowHint.confidence * 100),
-        })}
+  ) : permission?.shadowHint && shadowVerdict ? (
+    <span className="flex flex-col gap-1.5">
+      {rawReason ? <span>{rawReason}</span> : null}
+      <span className="ks-permission__shadow" data-verdict={shadowVerdict}>
+        <span className="ks-permission__shadow-dot" aria-hidden />
+        <span>
+          {t('permission.answer.shadowHint', {
+            tier: permission.shadowHint.tier === 'tier1' ? 1 : 2,
+            verdict: t(`permission.answer.shadowVerdict.${shadowVerdict}`),
+            confidence: Math.round(permission.shadowHint.confidence * 100),
+          })}
+        </span>
       </span>
     </span>
   ) : (
@@ -453,11 +461,11 @@ export function PermissionEntry({
                     type="button"
                     className="ui-prc__btn ks-permission__always"
                     disabled={busy}
-                    title={allowNote(s)}
+                    title={[allowWords(s), allowNote(s)].filter(Boolean).join(' · ')}
                     onClick={() => void respond(answers.allows[s])}
                   >
                     <Icon icon={TickDouble02Icon} size={14} />
-                    {allowWords(s)}
+                    <span className="ks-permission__always-label">{allowWords(s)}</span>
                   </button>
                 ))
           }

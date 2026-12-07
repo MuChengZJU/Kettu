@@ -388,8 +388,8 @@
       "kmb": "K / M / B"
     },
     "hideGoogleClaudeGptLimits": {
-      "name": "隐藏 Antigravity / Gemini 订阅中的 Claude & GPT 余量显示",
-      "description": "在用量页、侧边栏、输入框与设置页中隐藏 Antigravity 和 Gemini 订阅卡片里的 Claude 与 GPT 模型池余量条；底层低余量提醒与模型限制仍正常生效。",
+      "name": "隐藏 Antigravity / Gemini 中的 Claude 与 GPT 余量",
+      "description": "在用量页、侧边栏、输入框和设置页中，隐藏 Antigravity 与 Gemini 订阅里 Claude、GPT 模型池的余量条。低余量提醒与模型限制照常生效。",
       "keywords": "antigravity gemini claude gpt 套餐 限额 余量 配额 隐藏 模型池"
     },
     "clear": {

@@ -79,7 +79,7 @@ export function useApprovalSettingsRows(): RowDef[] {
             group,
             layout: 'block',
             render: (text) => (
-              <div className="grid gap-3">
+              <div className="grid min-w-0 gap-3">
                 {text}
                 <ApprovalRulesEditor key={hostId ?? 'local'} />
               </div>
@@ -91,7 +91,7 @@ export function useApprovalSettingsRows(): RowDef[] {
             group,
             layout: 'block',
             render: (text) => (
-              <div className="grid gap-3">
+              <div className="grid min-w-0 gap-3">
                 {text}
                 <SmartApprovalEditor key={hostId ?? 'local'} />
               </div>
