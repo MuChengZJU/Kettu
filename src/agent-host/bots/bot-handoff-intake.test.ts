@@ -506,4 +506,96 @@ describe('Messages Kettu sends to a Bot’s sessions on its own', () => {
       from: { report: false, event: { kind: 'resumed', reason: 'cut' } },
     })
   })
+
+  it('waits for slow readWorkReply before settling handoff and falls back to child summary when parent reply is empty', async () => {
+    let seq = 1
+    let releaseFirstReply!: (value: string) => void
+    const firstReplyPromise = new Promise<string>((resolve) => {
+      releaseFirstReply = resolve
+    })
+    const settledReports: Array<{ sessionId: string; text: string }> = []
+    const workStates = new Map<string, BotWorkSessionState>()
+
+    const bridge: BotSessionBridge = {
+      createMainSession: async () => ({ sessionId: `main-${seq++}` }),
+      createWorkSession: async () => {
+        const sessionId = `work-${seq++}`
+        workStates.set(sessionId, {
+          status: 'running',
+          permissionCount: 0,
+          error: null,
+          lastTurnEndedAt: null,
+          workPending: false,
+        })
+        return { sessionId, branch: null }
+      },
+      sendMessage: async () => {},
+      readLatestReply: async (sessionId) => {
+        if (sessionId.startsWith('work-')) return firstReplyPromise
+        return null
+      },
+      archiveSession: async () => {},
+      deleteSession: async () => {},
+      cancelSession: async () => {},
+      deliverReport: async (sessionId, text) => {
+        settledReports.push({ sessionId, text })
+      },
+      isSessionRunning: () => false,
+      isSessionActivelyRunning: () => false,
+      countBotWorkSessions: () => 0,
+      upsertReceiptJob: () => {},
+      addHandoffEntry: () => `handoff-${seq++}`,
+      updateHandoffEntry: () => {},
+    }
+
+    const manager = new BotManager({
+      userDataPath: tmpDir,
+      platform: 'darwin',
+      hostName: () => 'MacBook Pro',
+      settings: () => makeSettings(),
+      projects: () => [{ path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1 }],
+      agents: () => [fakeAgent()],
+      sessions: bridge,
+      emit: () => {},
+      reportDebounceMs: 5,
+      log: () => {},
+    })
+    managers.push(manager)
+    await manager.load()
+
+    const bot = await manager.create({
+      name: 'Dev',
+      handle: 'dev',
+      agentId: 'claude-code',
+      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
+    })
+
+    // Start a work handoff (handoffToWork) whose work session finishes while readWorkReply is slow.
+    const started = await manager.handoff({
+      botId: bot.id,
+      sessionId: 'caller-1',
+      text: 'Run audit',
+      title: 'Audit A',
+    })
+    expect(started.botSessionId).toBeTruthy()
+
+    const finishPromise = manager.onLocalSessionUpdate({
+      sessionId: started.botSessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: Date.now(),
+    })
+
+    // Handoff must NOT settle while readWorkReply is still in flight.
+    await new Promise((r) => setTimeout(r, 20))
+    expect(settledReports).toHaveLength(0)
+
+    releaseFirstReply('Detailed audit findings from work session')
+    await finishPromise
+
+    const finalReport = settledReports.find((r) => r.sessionId === 'caller-1')
+    expect(finalReport).toBeDefined()
+    expect(finalReport!.text).toContain('Detailed audit findings from work session')
+    expect(finalReport!.text).not.toContain('Completed "Audit A".')
+  })
 })
