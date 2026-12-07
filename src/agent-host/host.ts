@@ -2142,7 +2142,7 @@ export class AgentHost {
               ...(params.effort !== undefined ? { effort: params.effort } : {}),
               ...(params.mode !== undefined ? { mode: params.mode } : {}),
               ...(params.serviceTier !== undefined ? { serviceTier: params.serviceTier } : {}),
-              worktree: params.worktree === true,
+              ...(params.worktree !== undefined ? { worktree: params.worktree } : {}),
               ...(params.retryOf ? { retryOf: params.retryOf } : {}),
               ...(params.after ? { after: params.after } : {}),
               ...(params.fromFolderWork

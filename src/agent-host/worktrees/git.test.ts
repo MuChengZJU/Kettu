@@ -523,6 +523,46 @@ describe('createWorktreeGit', () => {
       expect(entryA?.baseOid).toBe(oidA)
       expect(entryB?.base).toBe('dev')
       expect(entryB?.baseOid).toBe(oidB)
+
+      // >8 unconfigured child repos: createDefault degrades to null instead of throwing tooManyRepos,
+      // while explicit manager.create still throws so interactive callers prompt the user to select.
+      const manyRoot = path.join(dir, 'many-repos')
+      await mkdir(manyRoot, { recursive: true })
+      const nineRepos: string[] = []
+      for (let i = 1; i <= 9; i++) {
+        const sub = path.join(manyRoot, `repo-${i}`)
+        await mkdir(sub, { recursive: true })
+        git(sub, 'init', '-b', 'main')
+        await writeFile(path.join(sub, 'f.txt'), `repo-${i}\n`)
+        git(sub, 'add', '.')
+        git(sub, 'commit', '-m', 'init')
+        nineRepos.push(await realpath(sub))
+      }
+      const manyReal = await realpath(manyRoot)
+      const manyManager = new WorktreeManager({
+        git: worktrees,
+        platform: process.platform === 'win32' ? 'win32' : 'darwin',
+        settings: () => ({
+          branchTemplate: 'kettu/{slug}',
+          copy: [],
+          setup: null,
+          waitForSetup: false,
+        }),
+        root: () => null,
+        projectRepositories: async (target) =>
+          target === manyReal ? { projectRoot: manyReal, repositories: nineRepos } : null,
+        env: async () => ({ ...process.env, ...ENV }),
+        log: () => {},
+      })
+      expect(await manyManager.createDefault(manyReal, { text: 'bot multi inspect' })).toBeNull()
+      await expect(
+        manyManager.create(manyReal, {
+          base: 'HEAD',
+          text: 'explicit multi',
+          projectRoot: manyReal,
+          projectRepositories: nineRepos,
+        }),
+      ).rejects.toThrow(/Select which repositories/i)
     })
   })
 

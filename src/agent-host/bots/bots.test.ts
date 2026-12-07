@@ -6814,23 +6814,39 @@ describe('Bot worktree allocation by permission level (#3902)', () => {
         { kind: 'project', hostId: 'devbox', path: '/srv/api', level: 'commands' },
         { kind: 'project', hostId: 'devbox', path: '/srv/readonly', level: 'read' },
       ],
-      limits: { ...DEFAULT_BOT_LIMITS, maxConcurrent: 10 },
+      limits: { ...DEFAULT_BOT_LIMITS, maxConcurrent: 12 },
     })
 
-    // 1. Main-chat write-capable dispatch gets a worktree even when worktree is omitted or false.
+    // 1. Main-chat write-capable dispatch gets a worktree by default when worktree is omitted.
     const writeReq = await manager.dispatch({
       botId: bot.id,
       targetHostId: null,
       projectPath: '/Users/dev/app',
       title: 'Fix login',
       prompt: 'Fix login bug',
-      worktree: false,
     })
     expect(writeReq.worktree).toBe(true)
     expect(vi.mocked(sessions.bridge.createWorkSession).mock.calls.at(-1)?.[0]).toMatchObject({
       projectPath: '/Users/dev/app',
       level: 'full',
       worktree: true,
+    })
+
+    // 1b. Explicit worktree: false opts out of worktree isolation and marks in-place write.
+    const inPlaceReq = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Edit in place',
+      prompt: 'Edit in place',
+      worktree: false,
+    })
+    expect(inPlaceReq.worktree).toBe(false)
+    expect(inPlaceReq.noWorktree).toBe(true)
+    expect(vi.mocked(sessions.bridge.createWorkSession).mock.calls.at(-1)?.[0]).toMatchObject({
+      projectPath: '/Users/dev/app',
+      level: 'full',
+      worktree: false,
     })
 
     // 2. Read-only project dispatch runs in the project folder even when caller passes worktree: true.
@@ -6915,7 +6931,6 @@ describe('Bot worktree allocation by permission level (#3902)', () => {
       projectPath: '/Users/dev/app',
       title: 'Channel write',
       prompt: 'Fix typo',
-      worktree: false,
       source: {
         kind: 'channel',
         channelKey: 'plugin:tg:writers',
@@ -6925,14 +6940,13 @@ describe('Bot worktree allocation by permission level (#3902)', () => {
     expect(channelWriteReq.level).toBe('write')
     expect(channelWriteReq.worktree).toBe(true)
 
-    // 6. Remote dispatch sets worktree from permission level regardless of params.worktree.
+    // 6. Remote dispatch allocates worktree by default for write-capable grants and skips read-only.
     await manager.dispatch({
       botId: bot.id,
       targetHostId: 'devbox',
       projectPath: '/srv/api',
       title: 'Remote write',
       prompt: 'Patch endpoint',
-      worktree: false,
     })
     await manager.dispatch({
       botId: bot.id,

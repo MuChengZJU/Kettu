@@ -169,7 +169,7 @@ import {
   type BotDeliveryAction,
 } from '@shared/bot-delivery'
 import type { BotChannelReplyLength, BotChannelReplySend } from '@shared/plugin-bot-channels'
-import type { ModeRank } from '@shared/permission-modes'
+import { isReadOnlyPermissionMode, type ModeRank } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
 import {
   isPermissionScope,
@@ -1025,6 +1025,7 @@ type WriterProbe = Pick<BotRequest, 'targetHostId' | 'projectPath' | 'targetPlat
   id?: string
   level?: BotGrantLevel
   workspace?: true
+  requestedMode?: string | null
 }
 
 /** What a webhook call came to: the answer for the caller and the work it led to. */
@@ -6587,10 +6588,24 @@ export class BotManager {
 
     // Work that would wait in line is not taken once the line is full.
     const offline = targetHostId !== null && (!hostInfo || !hostInfo.online)
-    const writesInPlace = isExtraFolder && level !== 'read'
+    const noWorktree = params.worktree === false
+    const readOnlyMode = isReadOnlyPermissionMode(requestedMode)
+    const useWorktree = botWorktreeForLevel(level, {
+      extraFolder: isExtraFolder,
+      ...(noWorktree ? { worktree: false } : {}),
+      readOnlyMode,
+    })
+    const writesInPlace = (isExtraFolder || !useWorktree) && level !== 'read' && !readOnlyMode
     const writerAhead = offline
       ? null
-      : this.writerAhead({ targetHostId, projectPath, targetPlatform, level, scope })
+      : this.writerAhead({
+          targetHostId,
+          projectPath,
+          targetPlatform,
+          level,
+          scope,
+          ...(requestedMode ? { requestedMode } : {}),
+        })
     if (before || writerAhead || (!offline && !this.hasConcurrencySlot(bot))) {
       this.assertQueueRoom(bot)
     }
@@ -6624,7 +6639,8 @@ export class BotManager {
       ...(params.once ? { once: true as const } : {}),
       ...(requestedMode ? { requestedMode } : {}),
       ...(requestedServiceTier ? { serviceTier: requestedServiceTier } : {}),
-      worktree: botWorktreeForLevel(level, { extraFolder: isExtraFolder }),
+      ...(noWorktree ? { noWorktree: true as const } : {}),
+      worktree: useWorktree,
       ...(writesInPlace ? { inPlace: true as const } : {}),
       branch: null,
       sessionId: null,
@@ -6962,6 +6978,8 @@ export class BotManager {
     request.worktree = botWorktreeForLevel(level, {
       workspace: request.workspace,
       extraFolder: target.source === 'extra_folder',
+      ...(request.noWorktree ? { worktree: false } : {}),
+      readOnlyMode: isReadOnlyPermissionMode(request.requestedMode),
     })
   }
 
@@ -7008,6 +7026,7 @@ export class BotManager {
   /** Whether work may change files in its folder: any level above read, outside the Bot's space. */
   private writesFiles(work: WriterProbe): boolean {
     if (work.workspace) return false
+    if (isReadOnlyPermissionMode(work.requestedMode)) return false
     return (work.level ?? grantLevelOfScope(work.scope.level)) !== 'read'
   }
 
@@ -7215,6 +7234,8 @@ export class BotManager {
     const useWorktree = botWorktreeForLevel(level, {
       workspace: request.workspace,
       extraFolder: request.extraFolder,
+      ...(request.noWorktree ? { worktree: false } : {}),
+      readOnlyMode: isReadOnlyPermissionMode(request.requestedMode),
     })
     request.worktree = useWorktree
     const launchRequestedMode =

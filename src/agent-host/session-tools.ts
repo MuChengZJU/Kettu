@@ -1331,9 +1331,9 @@ function projectTargetArg(o: Args): string | null | undefined {
   return trimmed === '' ? undefined : trimmed
 }
 
-function worktreeArg(o: Args): boolean {
+function optionalWorktreeArg(o: Args): boolean | undefined {
   const value = o.worktree
-  if (value === undefined || value === null) return false
+  if (value === undefined || value === null) return undefined
   if (typeof value !== 'boolean') throw invalid('worktree must be true or false.')
   return value
 }
@@ -2605,7 +2605,8 @@ export class SessionTools {
     const reported = report(o)
     const named = roleRef(o)
     const projectParam = projectTargetArg(o)
-    const useWorktree = worktreeArg(o)
+    const explicitWorktree = optionalWorktreeArg(o)
+    const useWorktree = explicitWorktree ?? false
     const retryOf = retryOfArg(o)
     const after = afterArg(o)
 
@@ -2655,7 +2656,7 @@ export class SessionTools {
         effort: pick.effort ?? null,
         mode: rawWantedMode,
         serviceTier: pick.serviceTier,
-        worktree: useWorktree,
+        ...(explicitWorktree !== undefined ? { worktree: explicitWorktree } : {}),
         ...(retryOf ? { retryOf } : {}),
         ...(after ? { after } : {}),
       })
@@ -2897,7 +2898,7 @@ export class SessionTools {
       effort: string | null
       mode?: string
       serviceTier?: string
-      worktree: boolean
+      worktree?: boolean
       fromFolderWork?: true
       retryOf?: string
       after?: string
@@ -2979,7 +2980,7 @@ export class SessionTools {
       ...(params.effort ? { effort: params.effort } : {}),
       ...(params.mode ? { mode: params.mode } : {}),
       ...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
-      worktree: params.worktree,
+      ...(params.worktree !== undefined ? { worktree: params.worktree } : {}),
       sourceSessionId: caller.sessionId,
       ...(params.fromFolderWork ? { fromFolderWork: true as const } : {}),
       ...(params.retryOf ? { retryOf: params.retryOf } : {}),
