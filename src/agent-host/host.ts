@@ -1,3 +1,5 @@
+import { DecisionCoordinator } from './approval/decision-coordinator'
+import type { ApprovalSecretsPush } from '@shared/approval-provider'
 import { randomUUID as mcpId } from 'node:crypto'
 import { githubReferenceOf } from '@shared/git'
 import type {
@@ -908,6 +910,7 @@ export class AgentHost {
     credentials: [],
     plainTextSecrets: false,
   }
+  private approvalSecrets: ApprovalSecretsPush = { version: 0, byId: {} }
   private sshSecrets: SshSecretsPush = { byId: {}, plainText: false }
   /** What was put off or refused, to publish later. */
   private readonly publishDrafts: PublishDrafts
@@ -1115,6 +1118,7 @@ export class AgentHost {
     this.approvalEngine = new ApprovalEngine({
       settings: normalizeApprovalSettings(options.settings.approval),
       audit: this.approvalAudit,
+      coordinator: new DecisionCoordinator(() => this.approvalSecrets),
     })
     this.env = new EnvironmentService({
       platform,
@@ -2345,6 +2349,9 @@ export class AgentHost {
     this.sessions = new SessionManager({
       platform,
       userDataPath: options.userDataPath,
+      approvalHostId: createHash('sha256')
+        .update(JSON.stringify([os.hostname(), options.userDataPath]))
+        .digest('hex'),
       approvalEngine: this.approvalEngine,
       approvalAudit: this.approvalAudit,
       persistApprovalGrant: (grant) => this.persistApprovalGrant(grant),
@@ -4048,10 +4055,13 @@ export class AgentHost {
   async updateSettings(next: HostSettings): Promise<void> {
     const previous = this.settings
     const previousHostName = this.localHostName()
-    this.settings = next
-    if (next.approval !== undefined) {
-      this.approvalEngine.updateSettings(normalizeApprovalSettings(next.approval))
+    if (
+      next.approval !== undefined &&
+      JSON.stringify(next.approval) !== JSON.stringify(previous.approval)
+    ) {
+      this.approvalEngine.updateSettings(next.approval)
     }
+    this.settings = next
     if (this.localHostName() !== previousHostName) {
       this.bots.hostNameChanged()
     }
@@ -4847,6 +4857,13 @@ export class AgentHost {
   }
 
   /** Replaces Managed SSH secret material in memory (never written by agent-host or sent to clients). */
+  setApprovalSecrets(secrets: ApprovalSecretsPush): void {
+    if (secrets.version > this.approvalSecrets.version) {
+      this.approvalSecrets = secrets
+      this.approvalEngine.coordinator.reset()
+    }
+  }
+
   setSshSecrets(secrets: SshSecretsPush): void {
     this.sshSecrets = secrets
   }
@@ -6639,6 +6656,7 @@ export class AgentHost {
 
   /** Stops every agent with the documented sequence, flushes the state files, then reports. */
   shutdown(): Promise<void> {
+    this.approvalEngine.coordinator.reset()
     if (this.activityTimer) {
       clearTimeout(this.activityTimer)
       this.activityTimer = null
@@ -6827,6 +6845,11 @@ export class AgentHost {
     const { agents, sessions, projects, artifacts, routines, memory } = this
     return {
       'agents.list': () => agents.list(),
+      'approval.testProvider': ({ configId }) => this.approvalEngine.testProvider(configId),
+      'approval.listSessionGrants': () => this.approvalEngine.grants.list(),
+      'approval.revokeSessionGrant': ({ grantId }) => this.approvalEngine.grants.revoke(grantId),
+      'approval.revokeSessionGrants': ({ sessionId }) =>
+        this.approvalEngine.grants.revokeTree(sessionId),
       'agents.check': ({ agentId }) => agents.check(agentId),
       'agents.reloadEnvironment': async () => {
         const result = await agents.reloadEnvironment()

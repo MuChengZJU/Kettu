@@ -176,9 +176,11 @@ export function webHost(previous: WebHost, state: LinkState, now: number): WebHo
         name: host.name,
         platform: host.platform,
         version: host.version,
-        connection: previous.address
-          ? { state: 'online', address: previous.address }
-          : { state: 'online', relay: relayUrl },
+        connection: {
+          state: 'online',
+          ...(previous.address ? { address: previous.address } : { relay: relayUrl }),
+          features: state.welcome.features,
+        },
         lastOnlineAt: now,
         device: { id: device.id, name: device.name },
       }
@@ -459,6 +461,11 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       setKeys: (patch) => admin('marketplace.setKeys', { patch }),
       setAgentEnv: (agentId, variable, value) =>
         admin('marketplace.setAgentEnv', { agentId, variable, value }),
+    },
+    approvalSecrets: {
+      list: () => admin('approvalSecrets.list', {}),
+      upsert: (input) => admin('approvalSecrets.upsert', { input }),
+      delete: (id) => admin('approvalSecrets.delete', { id }),
     },
     sshVault: {
       get: () => admin('sshVault.get'),

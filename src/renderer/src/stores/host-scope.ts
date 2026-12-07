@@ -71,7 +71,12 @@ export interface ScopeApi {
   remote: KettuApi['remote']
   dialogs: Pick<
     KettuApi['dialogs'],
-    'chooseAgentFolder' | 'chooseMcpbFile' | 'chooseTokenFile' | 'chooseAgentBinary' | 'chooseShell' | 'openProject'
+    | 'chooseAgentFolder'
+    | 'chooseMcpbFile'
+    | 'chooseTokenFile'
+    | 'chooseAgentBinary'
+    | 'chooseShell'
+    | 'openProject'
   >
   /** Shows a file of the host in this computer's file manager, or copies a path it cannot show. */
   showItem(path: string): Promise<void>
@@ -89,6 +94,7 @@ export interface ScopeApi {
   /** Sets or clears a variable an agent of the host starts with; the value is never read back. */
   setAgentEnv: KettuApi['marketplace']['setAgentEnv']
   /** Host-local Managed SSH Servers vault, shared credentials, import and audit log. */
+  approvalSecrets: KettuApi['approvalSecrets']
   sshVault: KettuApi['sshVault']
 }
 
@@ -183,6 +189,9 @@ export const LOCAL_SCOPE: HostScope = {
     },
     setAgentEnv: (agentId, variable, value) =>
       window.kettu.marketplace.setAgentEnv(agentId, variable, value),
+    get approvalSecrets() {
+      return window.kettu.approvalSecrets
+    },
     get sshVault() {
       return window.kettu.sshVault
     },
@@ -670,6 +679,11 @@ function createScope(hostId: string): OtherScope {
       },
       setAgentEnv: (agentId, variable, value) =>
         admin('marketplace.setAgentEnv', { agentId, variable, value }),
+      approvalSecrets: {
+        list: () => admin('approvalSecrets.list', {}),
+        upsert: (input) => admin('approvalSecrets.upsert', { input }),
+        delete: (id) => admin('approvalSecrets.delete', { id }),
+      },
       sshVault: {
         get: () => admin('sshVault.get'),
         setEnabled: (enabled) => admin('sshVault.setEnabled', { enabled }),

@@ -16,7 +16,11 @@ const SYNTAX = new Set([...'$`(){}<>!*?[]'])
  * Null for anything else: expansions, subshells, groups, redirections, globs, background jobs,
  * comments, line breaks, unterminated quotes and empty steps.
  */
-export function commandSteps(command: string, shell: Shell = 'posix'): string[][] | null {
+export function commandSteps(
+  command: string,
+  shell: Shell = 'posix',
+  rulePattern = false,
+): string[][] | null {
   const steps: string[][] = []
   let words: string[] = []
   let word: string | null = null
@@ -74,7 +78,12 @@ export function commandSteps(command: string, shell: Shell = 'posix'): string[][
         return null
       }
       if (!endStep()) return null
-    } else if (c < ' ' || c === '\x7f' || SYNTAX.has(c) || (c === '#' && word === null)) {
+    } else if (
+      c < ' ' ||
+      c === '\x7f' ||
+      (SYNTAX.has(c) && !(rulePattern && c === '*')) ||
+      (c === '#' && word === null)
+    ) {
       return null
     } else {
       word = (word ?? '') + c

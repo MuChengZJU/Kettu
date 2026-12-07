@@ -2251,6 +2251,7 @@ export type ToolContent =
   | { type: 'ref'; ref: ContentRef }
 
 export interface PendingPermission {
+  shadowHint?: import('./approval-provider').ShadowHint
   requestId: string
   options: PermissionOption[]
   // An ask's questions, answered together. `options` then holds the first question's choices and

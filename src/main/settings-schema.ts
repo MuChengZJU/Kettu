@@ -1,7 +1,11 @@
+import { smartConfig } from '@shared/approval-provider'
+import { approvedEndpoint } from '../agent-host/approval/safe-outbound'
 import type { McpConfigSource } from '@shared/mcp-discovery'
 // Pure validation and merging of settings.json and of the renderer's patches.
 
 import { isStartMode, START_MODE_CHARS, takesStartMode } from '@shared/agents'
+import { compileRules } from '../agent-host/approval/rule-parser'
+import { validateRuleSets } from '@shared/approval-rules'
 import { normalizeApprovalSettings } from '@shared/approval'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from '@shared/autofix'
 import { BROWSER_ENGINE_MODES, BROWSER_IDLE_DETACH_MODES } from '@shared/browser'
@@ -526,6 +530,30 @@ const SECTION_FIELDS = {
     allowAgentHandoff: isBoolean,
   },
   approval: {
+    shadowStartedAt: (v: unknown) =>
+      typeof v === 'number' && Number.isSafeInteger(v) && v > 0
+        ? null
+        : 'Invalid shadow start time',
+    smart: (value: unknown): string | null => {
+      try {
+        const cfg = smartConfig(value)
+        for (const tier of [cfg.tier1, cfg.tier2])
+          if (tier.endpoint) approvedEndpoint(tier.endpoint)
+        return null
+      } catch (error) {
+        return String(error)
+      }
+    },
+    rules: (value: unknown): string | null => {
+      const error = validateRuleSets(value)
+      if (error) return error
+      try {
+        compileRules(normalizeApprovalSettings({ rules: value }).rules)
+        return null
+      } catch (cause) {
+        return String(cause)
+      }
+    },
     enabled: isBoolean,
     forceManualAll: isBoolean,
     managedHarnesses: (value: unknown, path: string): string | null =>
@@ -1540,6 +1568,8 @@ function normalizeProxy(proxy: ProxySettings): ProxySettings {
  */
 export function validateSettingsPatch(raw: unknown): SettingsPatch {
   if (!isRecord(raw)) throw new SettingsError('Settings patch must be an object')
+  if (isRecord(raw.approval) && 'shadowStartedAt' in raw.approval)
+    throw new SettingsError('Shadow timing is managed by the host')
   const problems: string[] = []
   // Sections kept as checked, without what a value may carry beyond its type.
   const checked: Partial<SettingsPatch> = {}
@@ -1739,6 +1769,29 @@ export function mergeSettings(
     const changes = patch[section]
     if (changes) Object.assign(next[section], changes)
   }
+  if (patch.approval?.smart) {
+    next.approval.smart = smartConfig(patch.approval.smart, current.approval.smart)
+    const smart = next.approval.smart
+    if (
+      smart.tier1.enabled &&
+      !smart.shadowMode &&
+      (!current.approval.shadowStartedAt ||
+        Date.now() - current.approval.shadowStartedAt < 86400000)
+    )
+      throw new SettingsError('Active approval requires 24 hours of shadow mode')
+    if (!smart.tier1.enabled) delete next.approval.shadowStartedAt
+    else if (
+      smart.shadowMode &&
+      (!current.approval.shadowStartedAt || !current.approval.smart.shadowMode)
+    )
+      next.approval.shadowStartedAt = Date.now()
+    for (const tier of [next.approval.smart.tier1, next.approval.smart.tier2]) {
+      if (tier.enabled && (!tier.endpoint || !tier.model.trim()))
+        throw new SettingsError('An enabled approval tier requires an endpoint and model')
+    }
+  }
+  if (patch.approval?.rules)
+    next.approval.rules = { ...current.approval.rules, ...patch.approval.rules }
   if (patch.notifications?.sounds) {
     next.notifications.sounds = {
       ...current.notifications.sounds,
@@ -2079,10 +2132,13 @@ export interface LoadedSettings {
  */
 export function parseSettingsFile(raw: unknown): LoadedSettings {
   const settings = structuredClone(DEFAULT_SETTINGS)
-  if (!isRecord(raw))
+  if (!isRecord(raw)) {
+    settings.approval.forceManualAll = true
     return { settings, problems: ['The file is not a JSON object'], readOnly: false }
+  }
   const version = raw.version
   if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+    settings.approval.forceManualAll = true
     return { settings, problems: ['"version" is missing or invalid'], readOnly: false }
   }
   const problems: string[] = []
@@ -2096,9 +2152,11 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
     const value = raw[section]
     if (value === undefined) continue
     if (!isRecord(value)) {
+      if (section === 'approval') settings.approval.forceManualAll = true
       problems.push(`"${section}" must be an object`)
       continue
     }
+    const problemCount = problems.length
     const fields: Record<string, Check> = SECTION_FIELDS[section]
     const target = settings[section] as Record<string, unknown>
     for (const [key, check] of Object.entries(fields)) {
@@ -2111,6 +2169,12 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
       const problem = check(value[key], `${section}.${key}`)
       if (problem) problems.push(problem)
       else target[key] = value[key]
+    }
+    if (section === 'approval') {
+      settings.approval =
+        problems.length > problemCount
+          ? normalizeApprovalSettings({ forceManualAll: true })
+          : normalizeApprovalSettings(settings.approval)
     }
   }
   const normalizedAppIcon = normalizeAppIcon(settings.appearance.appIcon)

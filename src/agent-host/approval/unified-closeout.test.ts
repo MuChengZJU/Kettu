@@ -12,11 +12,7 @@ import {
 import { answerSettingsCall } from '../../main/settings-call'
 import { KETTU_ALLOW_PERSIST_OPTION_ID } from '@shared/permission-modes'
 import type { PermissionOption, StopReason, ToolEntry } from '@shared/thread'
-import {
-  AgyUserAskRules,
-  evaluateAgyPermission,
-  parseAgyRule,
-} from '../acp/agy-auto-policy'
+import { AgyUserAskRules, evaluateAgyPermission, parseAgyRule } from '../acp/agy-auto-policy'
 import type { AgentManager } from '../agents'
 import type { PermissionRequest, SessionTarget } from '../connection'
 import { Diagnostics } from '../diagnostics'
@@ -381,7 +377,11 @@ describe('Unified cross-harness approval closeout', () => {
           targets.set(acpId, t)
         },
         unregister: () => {},
-        newSession: async () => ({ sessionId: `${agentId}-sess-${++sessionSeq}`, config: [], commands: [] }),
+        newSession: async () => ({
+          sessionId: `${agentId}-sess-${++sessionSeq}`,
+          config: [],
+          commands: [],
+        }),
         loadSession: async () => ({ config: [], commands: [] }),
         prompt: async () => {
           await new Promise<void>((resolve) => {
@@ -471,7 +471,11 @@ describe('Unified cross-harness approval closeout', () => {
     const claudeTarget = targets.get('claude-code-sess-2')!
     const codexTarget = targets.get('codex-sess-3')!
 
-    const makeReq = (id: string, title: string, toolKind: ToolEntry['toolKind']): PermissionRequest => ({
+    const makeReq = (
+      id: string,
+      title: string,
+      toolKind: ToolEntry['toolKind'],
+    ): PermissionRequest => ({
       toolCallId: `call-${id}`,
       toolEntryId: id,
       options: BASIC_OPTIONS,
@@ -616,9 +620,9 @@ describe('Unified cross-harness approval closeout', () => {
     const claudeSnap = await sessions.snapshot(claudeSession.id)
     const forceEntry = claudeSnap.entries.find((x) => x.id === 'tool-claude-force') as ToolEntry
     expect(forceEntry.permission?.manualOnce).toBe(true)
-    expect(
-      forceEntry.permission?.options.some((o) => o.id === KETTU_ALLOW_PERSIST_OPTION_ID),
-    ).toBe(false)
+    expect(forceEntry.permission?.options.some((o) => o.id === KETTU_ALLOW_PERSIST_OPTION_ID)).toBe(
+      false,
+    )
 
     await sessions.respond(claudeSession.id, forceEntry.permission!.requestId, {
       optionId: 'reject-once',
@@ -758,12 +762,20 @@ describe('Unified cross-harness approval closeout', () => {
 
     // 1) Env-prefixed force push MUST hit L3 even with `git push` in allowedCommandPrefixes
     expect(
-      (await engine.evaluate(await makeCmd('CI=1 git push --force origin main'), { ceiling: autoCeiling, safeTemp }))
-        .kind,
+      (
+        await engine.evaluate(await makeCmd('CI=1 git push --force origin main'), {
+          ceiling: autoCeiling,
+          safeTemp,
+        })
+      ).kind,
     ).toBe('l3_manual_once')
     expect(
-      (await engine.evaluate(await makeCmd('GIT_SSH_COMMAND=evil git status'), { ceiling: autoCeiling, safeTemp }))
-        .kind,
+      (
+        await engine.evaluate(await makeCmd('GIT_SSH_COMMAND=evil git status'), {
+          ceiling: autoCeiling,
+          safeTemp,
+        })
+      ).kind,
     ).toBe('l3_manual_once')
     expect(
       (
@@ -788,8 +800,12 @@ describe('Unified cross-harness approval closeout', () => {
       ).toBe('l3_manual_once')
     }
     expect(
-      (await engine.evaluate(await makeCmd('git reset --me HEAD~1'), { ceiling: autoCeiling, safeTemp }))
-        .kind,
+      (
+        await engine.evaluate(await makeCmd('git reset --me HEAD~1'), {
+          ceiling: autoCeiling,
+          safeTemp,
+        })
+      ).kind,
     ).toBe('no_match')
 
     // 3) run_checks rejects arbitrary scripts, config-injection flags, unknown leading flags, go -exec, and path-traversal executables
@@ -812,10 +828,9 @@ describe('Unified cross-harness approval closeout', () => {
         cwd: projectDir,
         rawArgs: { cwd: projectDir, commands: [{ command: badCheck }] },
       })
-      expect(
-        (await engine.evaluate(f, { ceiling: autoCeiling, safeTemp })).kind,
-        badCheck,
-      ).toBe('no_match')
+      expect((await engine.evaluate(f, { ceiling: autoCeiling, safeTemp })).kind, badCheck).toBe(
+        'no_match',
+      )
     }
 
     // 4) Trusted external MCP cannot bypass plan/read-only ceiling without explicit read-only semantics
@@ -911,7 +926,10 @@ describe('Unified cross-harness approval closeout', () => {
       settings: {
         get: () => ({ approval: currentApproval }) as never,
         update: (patch: unknown) => {
-          currentApproval = (patch as { approval: ApprovalSettings }).approval
+          currentApproval = {
+            ...currentApproval,
+            ...(patch as { approval: Partial<ApprovalSettings> }).approval,
+          }
           return { approval: currentApproval } as never
         },
         flush: async () => {
@@ -961,7 +979,10 @@ describe('Unified cross-harness approval closeout', () => {
       settings: {
         get: () => ({ approval: currentApproval }) as never,
         update: (patch: unknown) => {
-          currentApproval = (patch as { approval: ApprovalSettings }).approval
+          currentApproval = {
+            ...currentApproval,
+            ...(patch as { approval: Partial<ApprovalSettings> }).approval,
+          }
           return { approval: currentApproval } as never
         },
         flush: async () => {

@@ -1,3 +1,4 @@
+import { KETTU_ALLOW_FINE_SESSION_OPTION_ID } from '@shared/permission-modes'
 // Core Kettu Bot coordinator (BotManager): manages local Bot definitions, isolated main
 // conversations, plugin-provided external channels, Routines, the 6-step cross-computer
 // dispatch pipeline, offline pending queues, concurrency/daily/plan guardrails,
@@ -3900,6 +3901,8 @@ export class BotManager {
       throw notFound(t('session.waiting.permission.gone'))
     }
     if ('optionId' in answer) {
+      if (answer.optionId === KETTU_ALLOW_FINE_SESSION_OPTION_ID && actor === 'bot')
+        throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
       const opt = tracked.snapshot.permission.options.find((o) => o.id === answer.optionId)
       const isAllow = opt?.kind === 'allow_once' || opt?.kind === 'allow_always'
       const allowedActors =

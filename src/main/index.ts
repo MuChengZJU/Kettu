@@ -1,3 +1,4 @@
+import { ApprovalSecrets } from './approval-secrets'
 import { homedir, hostname } from 'node:os'
 import { join } from 'node:path'
 import { latestWorkSessionReply } from '../agent-host/carried-context'
@@ -305,6 +306,7 @@ async function start(): Promise<void> {
     () => !!computerHold?.window,
   )
   const [settings, windowState, appState, themeFolder, themeSources, pluginThemes] = await loading
+  settings.watchPolicy(join(userDataPath, 'settings.json'))
   syncLoginItem(settings.get().general.openAtLogin)
   const start = startMode(
     process.platform,
@@ -686,6 +688,9 @@ async function start(): Promise<void> {
     changed: (contents) => hostRef.current?.pushMarketKeys(contents),
     log: createLogger('market-keys'),
   })
+  const approvalSecrets = await ApprovalSecrets.load(userDataPath, identityCipher, (secrets) =>
+    hostRef.current?.pushApprovalSecrets(secrets),
+  )
   const sshSecrets = await SshSecretsStore.load({
     file: sshSecretsFile(userDataPath),
     cipher: identityCipher,
@@ -864,6 +869,7 @@ async function start(): Promise<void> {
     colorMode,
     marketKeys: () => marketKeys.contentsForHost(),
     sshVault: () => sshVault.snapshot(),
+    approvalSecrets: () => approvalSecrets.push(),
     sshSecrets: () => sshSecrets.pushPayload(),
     onSshAudit: (record) => void sshAudit.append(record),
     onBattery: () => (process.platform === 'win32' ? powerMonitor.isOnBatteryPower() : null),
@@ -1747,6 +1753,7 @@ async function start(): Promise<void> {
     },
     clearUpdateResume: () => clearUpdateResume(userDataPath),
     shutDown: async () => {
+      settings.stopWatchingPolicy()
       notificationSoundPlayer.dispose()
       browserTabsReporter.dispose()
       clockJump?.stop()
@@ -1907,6 +1914,7 @@ async function start(): Promise<void> {
     },
     themes,
     marketKeys,
+    approvalSecrets,
     sshVault,
     sshAudit,
     thumbnail: (id, version, layout) => artifacts.thumbnail(ownArtifact(id), version, layout),
@@ -2056,6 +2064,7 @@ async function start(): Promise<void> {
     mediaGrants,
     sharing,
     marketKeys,
+    approvalSecrets,
     sshVault,
     sshAudit,
     remoteHost,

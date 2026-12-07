@@ -9,6 +9,7 @@ import {
 import { Trans, useTranslation } from 'react-i18next'
 import {
   KETTU_ALLOW_PERSIST_OPTION_ID,
+  KETTU_ALLOW_FINE_SESSION_OPTION_ID,
   KETTU_ALLOW_SESSION_OPTION_ID,
 } from '@shared/permission-modes'
 import {
@@ -235,7 +236,11 @@ export function PermissionEntry({
   const allowWords = (s: PermissionScope): string => {
     const option = answers.allows[s]
     if (!option) return ''
-    if (option.id === KETTU_ALLOW_SESSION_OPTION_ID) return t('permission.card.allowSession')
+    if (
+      option.id === KETTU_ALLOW_SESSION_OPTION_ID ||
+      option.id === KETTU_ALLOW_FINE_SESSION_OPTION_ID
+    )
+      return t('permission.card.allowSession')
     if (option.id === KETTU_ALLOW_PERSIST_OPTION_ID) return plainName(option.name)
     const alike = answers.scopes.filter((x) => answers.allows[x]?.kind === option.kind).length
     if (alike === 1 && option.kind === 'allow_once') return t('permission.card.allowOnce')
@@ -247,7 +252,11 @@ export function PermissionEntry({
   const allowNote = (s: PermissionScope): string | undefined => {
     const option = answers.allows[s]
     if (!option) return undefined
-    if (option.id === KETTU_ALLOW_SESSION_OPTION_ID) return option.description
+    if (
+      option.id === KETTU_ALLOW_SESSION_OPTION_ID ||
+      option.id === KETTU_ALLOW_FINE_SESSION_OPTION_ID
+    )
+      return option.description
     if (option.id === KETTU_ALLOW_PERSIST_OPTION_ID) return option.description
     const name = plainName(option.name)
     return name === allowWords(s) ? option.description : name
@@ -377,6 +386,19 @@ export function PermissionEntry({
         {t('permission.answer.redlineSeal')}
       </span>
       {rawReason ? <span>{rawReason}</span> : null}
+    </span>
+  ) : permission?.shadowHint ? (
+    <span className="flex flex-col gap-1">
+      {rawReason}
+      <span className="text-xs text-muted-foreground">
+        {t('permission.answer.shadowHint', {
+          tier: permission.shadowHint.tier === 'tier1' ? 1 : 2,
+          verdict: t(
+            `permission.answer.shadowVerdict.${permission.shadowHint.injectionSuspected ? 'ask' : permission.shadowHint.verdict}`,
+          ),
+          confidence: Math.round(permission.shadowHint.confidence * 100),
+        })}
+      </span>
     </span>
   ) : (
     rawReason

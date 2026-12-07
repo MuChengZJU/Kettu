@@ -2,9 +2,13 @@
 // Chinese explanation generation, and Step 3 L2 DecisionProvider hook.
 
 import { createHash } from 'node:crypto'
+import type { ShadowHint, TierId } from '@shared/approval-provider'
+import { DecisionCoordinator } from './decision-coordinator'
+import { classifierState } from './providers/sanitize'
 import type { ApprovalAnswerActor, ApprovalSettings, RedlineCode } from '@shared/approval'
 import {
   KETTU_ALLOW_PERSIST_OPTION_ID,
+  KETTU_ALLOW_FINE_SESSION_OPTION_ID,
   KETTU_ALLOW_SESSION_OPTION_ID,
 } from '@shared/permission-modes'
 import type { PermissionOption } from '@shared/thread'
@@ -13,37 +17,8 @@ import { redactSecrets, type ApprovalAuditLog } from './audit'
 import { formatApprovalExplanation } from './explainer'
 import type { ApprovalFacts } from './facts'
 import type { SafeTempContext } from './redlines'
+import { SessionGrants } from './session-grants'
 import { RuleEngine, type AdapterCandidate, type EffectiveCeiling } from './rules'
-
-/** Reserved Step 3 interface for JEV fast judge -> LLM judge -> human, plus shadow mode. */
-export interface DecisionProviderContext {
-  readonly facts: ApprovalFacts
-  readonly ceiling: EffectiveCeiling
-  readonly policyVersion: number
-  /** Short-lived deduplication key: hash(subjectKey, canonicalFacts, ceiling, policyVersion). */
-  readonly dedupeKey: string
-}
-
-export type L2Decision =
-  | {
-      readonly kind: 'allow'
-      readonly tier: 'jev_fast' | 'llm_judge'
-      readonly confidence: number
-      readonly reason: string
-    }
-  | {
-      readonly kind: 'ask'
-      readonly tier: 'jev_fast' | 'llm_judge'
-      readonly confidence: number
-      readonly reason: string
-    }
-  | { readonly kind: 'abstain'; readonly reason?: string }
-
-export interface DecisionProvider {
-  readonly mode: 'off' | 'shadow' | 'active'
-  /** Hard end-to-end deadline of 2000ms; timeout or error must be treated as abstain. */
-  decide(ctx: DecisionProviderContext, signal: AbortSignal): Promise<L2Decision>
-}
 
 export type EngineEvaluation =
   | { readonly kind: 'passthrough_interactive' }
@@ -66,6 +41,7 @@ export type EngineEvaluation =
     }
   | {
       readonly kind: 'ask_user'
+      readonly shadow?: () => Promise<ShadowHint | null>
       readonly manualOnce: boolean
       readonly allowBatchAutoResolve: boolean
       readonly allowedActors: readonly ApprovalAnswerActor[]
@@ -79,6 +55,7 @@ export type EngineEvaluation =
     }
 
 export interface EngineEvaluateInput {
+  readonly sessionGrant?: () => boolean
   readonly requestId: string
   readonly hostId: string
   readonly interactive: boolean
@@ -94,8 +71,6 @@ export interface EngineEvaluateInput {
   readonly hardDenyPatterns?: readonly string[]
 }
 
-const L2_TIMEOUT_MS = 2000
-
 /** Filters out persistent/session allow options for manualOnce redline cards. */
 export function filterManualOnceOptions(options: readonly PermissionOption[]): PermissionOption[] {
   return options.filter(
@@ -103,6 +78,7 @@ export function filterManualOnceOptions(options: readonly PermissionOption[]): P
       opt.kind !== 'allow_always' &&
       opt.id !== KETTU_ALLOW_SESSION_OPTION_ID &&
       opt.id !== KETTU_ALLOW_PERSIST_OPTION_ID &&
+      opt.id !== KETTU_ALLOW_FINE_SESSION_OPTION_ID &&
       opt.id !== SESSION_ALLOW_OPTION_ID,
   )
 }
@@ -165,39 +141,21 @@ function primaryTargetOf(facts: ApprovalFacts): string {
   return facts.rawToolName
 }
 
-function computeDedupeKey(
-  facts: ApprovalFacts,
-  ceiling: EffectiveCeiling,
-  policyVersion: number,
-): string {
-  const payload = JSON.stringify({
-    sessionId: facts.rootSessionId,
-    tool: facts.rawToolName,
-    effect: facts.effectKind,
-    cmds: facts.commands.map((c) => c.raw),
-    read: facts.paths.read.map((p) => p.canonical ?? p.raw),
-    write: facts.paths.write.map((p) => p.canonical ?? p.raw),
-    del: facts.paths.delete.map((p) => p.canonical ?? p.raw),
-    mode: ceiling.mode,
-    scope: ceiling.scopeActive ? ceiling.withinScope : null,
-    policyVersion,
-  })
-  return createHash('sha256').update(payload).digest('hex').slice(0, 24)
-}
-
 export class ApprovalEngine {
+  readonly grants = new SessionGrants()
   readonly rules: RuleEngine
   readonly audit: ApprovalAuditLog
-  private decisionProvider: DecisionProvider | null
+  readonly coordinator: DecisionCoordinator
 
   constructor(options: {
     settings?: Partial<ApprovalSettings>
     audit: ApprovalAuditLog
-    decisionProvider?: DecisionProvider | null
+    coordinator?: DecisionCoordinator
   }) {
     this.rules = new RuleEngine(options.settings)
     this.audit = options.audit
-    this.decisionProvider = options.decisionProvider ?? null
+    this.coordinator =
+      options.coordinator ?? new DecisionCoordinator(() => ({ version: 0, byId: {} }))
   }
 
   getSettings(): ApprovalSettings {
@@ -209,11 +167,24 @@ export class ApprovalEngine {
   }
 
   updateSettings(next: ApprovalSettings): number {
-    return this.rules.updateConfig(next)
+    const version = this.rules.updateConfig(next)
+    this.grants.clear()
+    this.coordinator.reset()
+    return version
   }
 
-  setDecisionProvider(provider: DecisionProvider | null): void {
-    this.decisionProvider = provider
+  async testProvider(configId: TierId) {
+    const smart = this.getSettings().smart
+    const result = await this.coordinator.evaluate(
+      'probe',
+      String(this.getPolicyVersion()),
+      smart,
+      JSON.stringify({ effect: 'execute', commands: [['git', 'status']] }),
+      true,
+      configId,
+    )
+    const score = result.scores[0]
+    return { ok: !!score, latencyMs: score?.latencyMs ?? null }
   }
 
   /** Evaluates whether a managed harness permission request should auto-allow, deny, or ask. */
@@ -224,7 +195,7 @@ export class ApprovalEngine {
 
     const allowOnceId = pickAllowOnceOption(input.options)
     const rejectOnceId = pickRejectOnceOption(input.options)
-    const template = this.rules.getSettings().explanationTemplate
+    const { smart, shadowStartedAt, explanationTemplate: template } = this.rules.getSettings()
     const target = primaryTargetOf(input.facts)
 
     const verdict = await this.rules.evaluate(input.facts, {
@@ -235,6 +206,7 @@ export class ApprovalEngine {
       agyUserAllowRules: input.agyUserAllowRules,
       autoAllowedTools: input.autoAllowedTools,
       allowOnceOptionId: allowOnceId,
+      sessionGrant: input.sessionGrant,
       hardDenyPatterns: input.hardDenyPatterns,
     })
 
@@ -266,7 +238,7 @@ export class ApprovalEngine {
         redactedTarget: target,
         decisionSource: 'hard_deny',
         ruleId: verdict.ruleId,
-        redlineCode: null,
+        redlineCode: verdict.redlineCode ?? null,
         manualOnce: true,
         actor: 'engine',
         deviceId: null,
@@ -478,50 +450,115 @@ export class ApprovalEngine {
       }
     }
 
-    // 6. Optional Step 3 L2 DecisionProvider hook (off / shadow / active)
-    if (this.decisionProvider && this.decisionProvider.mode !== 'off') {
-      const l2 = await this.invokeDecisionProvider(
-        this.decisionProvider,
-        input.facts,
-        input.ceiling,
-        verdict.policyVersion,
-      )
-      if (this.decisionProvider.mode === 'shadow') {
-        await this.audit.record({
-          requestId: input.requestId,
-          stage: 'shadow_evaluated',
-          policyVersion: verdict.policyVersion,
-          hostId: input.hostId,
-          sessionId: input.facts.sessionId,
-          rootSessionId: input.facts.rootSessionId,
-          origin: input.facts.origin,
-          harness: input.facts.harness,
-          agentId: input.facts.agentId,
-          mode: input.ceiling.mode,
-          toolName: input.facts.rawToolName,
-          effectKind: input.facts.effectKind,
-          mcpServer: input.facts.mcp?.canonicalServer ?? null,
-          mcpTool: input.facts.mcp?.tool ?? null,
-          redactedTarget: target,
-          decisionSource: l2.kind === 'abstain' ? 'l2_shadow_abstain' : `l2_shadow_${l2.tier}`,
-          ruleId: l2.kind === 'abstain' ? 'l2:abstain' : `l2:${l2.tier}:${l2.kind}`,
-          redlineCode: null,
-          manualOnce: false,
-          actor: 'engine',
-          deviceId: null,
-          explanation: l2.reason ?? null,
-        })
-      } else if (this.decisionProvider.mode === 'active' && l2.kind === 'allow' && allowOnceId) {
-        return this.commitAutoAllow({
-          input,
-          optionId: allowOnceId,
-          by: 'policy',
-          ruleId: `l2:${l2.tier}`,
-          summaryNote: l2.tier === 'jev_fast' ? '快速评估放行' : '模型评估放行',
-          policyVersion: verdict.policyVersion,
-          target,
-          template,
-        })
+    let shadow: (() => Promise<ShadowHint | null>) | undefined
+    let injectionSuspected = false
+    if (smart.tier1.enabled && this.audit.isHealthy()) {
+      const { facts } = input
+      const { policyVersion } = verdict
+      const score = async () => {
+        const summary = classifierState(facts, input.ceiling)
+        const subject = JSON.stringify([
+          input.hostId,
+          facts.sessionId,
+          facts.rootSessionId,
+          facts.origin,
+        ])
+        const fingerprint = createHash('sha256')
+          .update(JSON.stringify([{ ...facts, toolCallId: null }, input.ceiling, policyVersion]))
+          .digest('hex')
+        return this.coordinator.evaluate(
+          subject,
+          fingerprint,
+          smart,
+          summary.state,
+          summary.complete,
+        )
+      }
+      const auditBase = {
+        requestId: input.requestId,
+        policyVersion,
+        hostId: input.hostId,
+        sessionId: facts.sessionId,
+        rootSessionId: facts.rootSessionId,
+        origin: facts.origin,
+        harness: facts.harness,
+        agentId: facts.agentId,
+        mode: input.ceiling.mode,
+        toolName: facts.rawToolName,
+        effectKind: facts.effectKind,
+        mcpServer: facts.mcp?.canonicalServer ?? null,
+        mcpTool: facts.mcp?.tool ?? null,
+        redactedTarget: target,
+        decisionSource: 'classifier',
+        ruleId: 'smart:classifier',
+        redlineCode: null,
+        manualOnce: false,
+        actor: 'engine' as const,
+        deviceId: null,
+        explanation: null,
+      }
+      const evaluate = async () => {
+        const result = await score()
+        let audited = true
+        for (const tier of result.scores) {
+          const record = await this.audit.record({
+            ...auditBase,
+            stage: tier.tier === 'tier1' ? 'tier1_scored' : 'tier2_scored',
+            model: tier.model,
+            protocol: tier.protocol,
+            confidence: tier.confidence,
+            injectionRisk: tier.injectionRisk,
+            latencyMs: tier.latencyMs,
+            shared: result.shared,
+            scoreVerdict: tier.verdict,
+          })
+          audited = audited && record.ok
+        }
+        return { ...result, audited }
+      }
+      if (smart.shadowMode || !shadowStartedAt || Date.now() - shadowStartedAt < 86400000) {
+        shadow = async () => {
+          if (policyVersion !== this.getPolicyVersion()) return null
+          const result = await evaluate()
+          await this.audit.record({
+            ...auditBase,
+            stage: 'shadow_scored',
+            scoreVerdict: result.decision,
+          })
+          return policyVersion === this.getPolicyVersion() ? result.hint : null
+        }
+      } else {
+        const result = await evaluate()
+        injectionSuspected = result.scores.some((s) => s.injectionSuspected)
+        if (result.audited && this.audit.isHealthy() && policyVersion === this.getPolicyVersion()) {
+          if (result.decision === 'allow' && allowOnceId)
+            return this.commitAutoAllow({
+              input,
+              optionId: allowOnceId,
+              by: 'policy',
+              ruleId: 'smart:allow',
+              summaryNote: 'Classifier approval',
+              policyVersion,
+              target,
+              template,
+            })
+          if (result.decision === 'deny') {
+            const rec = await this.audit.record({
+              ...auditBase,
+              stage: 'auto_denied',
+              ruleId: 'smart:deny',
+            })
+            if (rec.ok)
+              return {
+                kind: 'auto_deny',
+                optionId: rejectOnceId,
+                ruleId: 'smart:deny',
+                policyVersion,
+                auditId: rec.event.auditId,
+                explanation: 'Classifier denial',
+              }
+          }
+        }
       }
     }
 
@@ -536,14 +573,17 @@ export class ApprovalEngine {
     })
     return {
       kind: 'ask_user',
-      manualOnce: false,
-      allowBatchAutoResolve: true,
-      allowedActors: ALL_SETTLEMENT_ACTORS,
+      manualOnce: injectionSuspected,
+      shadow,
+      allowBatchAutoResolve: !injectionSuspected,
+      allowedActors: injectionSuspected ? USER_ONLY_ACTORS : ALL_SETTLEMENT_ACTORS,
       risk: input.facts.upstreamRisk === 'safe' ? 'safe' : 'risky',
       ruleId: 'default:ask',
       explanation,
-      filteredOptions: [...input.options],
-      allowSessionOption: true,
+      filteredOptions: injectionSuspected
+        ? filterManualOnceOptions(input.options)
+        : [...input.options],
+      allowSessionOption: !injectionSuspected,
       policyVersion: verdict.policyVersion,
     }
   }
@@ -630,29 +670,6 @@ export class ApprovalEngine {
       filteredOptions: filterManualOnceOptions(input.options),
       allowSessionOption: false,
       policyVersion,
-    }
-  }
-
-  private async invokeDecisionProvider(
-    provider: DecisionProvider,
-    facts: ApprovalFacts,
-    ceiling: EffectiveCeiling,
-    policyVersion: number,
-  ): Promise<L2Decision> {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), L2_TIMEOUT_MS)
-    try {
-      const ctx: DecisionProviderContext = {
-        facts,
-        ceiling,
-        policyVersion,
-        dedupeKey: computeDedupeKey(facts, ceiling, policyVersion),
-      }
-      return await provider.decide(ctx, controller.signal)
-    } catch {
-      return { kind: 'abstain', reason: 'provider_error_or_timeout' }
-    } finally {
-      clearTimeout(timer)
     }
   }
 }

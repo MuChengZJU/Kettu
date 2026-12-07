@@ -71,6 +71,7 @@ export interface DaemonAdminOptions {
   /** Remote self-updater when this daemon runs as an install-script service. */
   updates?: (AdminUpdates & { supported?: boolean }) | null
   marketKeys: HostAdminDeps['marketKeys']
+  approvalSecrets?: HostAdminDeps['approvalSecrets']
   sshVault?: HostAdminDeps['sshVault']
   sshAudit?: HostAdminDeps['sshAudit']
   /** Checks the owner's own relay and switches to it once it passed. */
@@ -107,6 +108,7 @@ export async function startDaemonAdmin({
   diagnostics,
   updates = null,
   marketKeys,
+  approvalSecrets,
   sshVault = null,
   sshAudit = null,
   useOwnRelay,
@@ -214,6 +216,7 @@ export async function startDaemonAdmin({
     diagnostics: diagnostics ?? null,
     themes,
     marketKeys,
+    approvalSecrets,
     sshVault,
     sshAudit,
     thumbnail: null,

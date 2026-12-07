@@ -23,6 +23,8 @@ describe('approval settings normalization', () => {
       explanationTemplate: '{reason} ({target})',
     })
     expect(normalized).toEqual({
+      smart: DEFAULT_APPROVAL_SETTINGS.smart,
+      rules: { allow: [], deny: [], ask: [] },
       enabled: false,
       forceManualAll: true,
       managedHarnesses: ['pi', 'deepseek'],

@@ -1,3 +1,4 @@
+import type { ApprovalSecretsPush } from '@shared/approval-provider'
 import type { McpInstallEntry } from '@shared/mcp-discovery'
 // The daemon's side of the hosts, as main's AgentHost, TerminalHost and RemoteHost are the app's:
 // their init, what they ask of main, and what is left after a crash. The daemon has no windows,
@@ -186,6 +187,7 @@ export interface HostsOptions {
   /** Managed SSH servers topology snapshot pushed to agent-host at start and on change. */
   sshVault?(): SshVaultSnapshot
   /** Managed SSH secrets pushed strictly into agent-host memory at start and on change. */
+  approvalSecrets?(): ApprovalSecretsPush
   sshSecrets?(): SshSecretsPush
   /** Appends an SSH audit record emitted by agent-host to the host-local audit log. */
   onSshAudit?(record: SshAuditRecord): void
@@ -363,6 +365,9 @@ export class Hosts {
         { type: 'host:market-keys', ...options.marketKeys() },
         ...(options.sshVault
           ? [{ type: 'host:ssh-vault' as const, vault: options.sshVault() }]
+          : []),
+        ...(options.approvalSecrets
+          ? [{ type: 'host:approval-secrets' as const, secrets: options.approvalSecrets() }]
           : []),
         ...(options.sshSecrets
           ? [{ type: 'host:ssh-secrets' as const, secrets: options.sshSecrets() }]
@@ -994,6 +999,10 @@ export class Hosts {
   }
 
   /** Pushes updated Managed SSH secrets directly into agent-host memory. */
+  pushApprovalSecrets(secrets: ApprovalSecretsPush): void {
+    this.agent.post({ type: 'host:approval-secrets', secrets })
+  }
+
   sshSecretsChanged(secrets: SshSecretsPush): void {
     this.agent.post({ type: 'host:ssh-secrets', secrets })
   }

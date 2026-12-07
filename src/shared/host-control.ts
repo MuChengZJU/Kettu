@@ -1,3 +1,4 @@
+import type { ApprovalSecretsPush } from '@shared/approval-provider'
 import type { McpInstallEntry } from './mcp-discovery'
 // Messages between main and the hosts: over `utilityProcess` messaging in the desktop app, or the
 // IPC of `child_process.fork` when a host runs under Node.js.
@@ -175,6 +176,7 @@ export type MainToHost =
     }
   // Host-local Managed SSH Servers metadata and secret pushes (secrets go to agent-host memory only).
   | { type: 'host:ssh-vault'; vault: SshVaultSnapshot }
+  | { type: 'host:approval-secrets'; secrets: ApprovalSecretsPush }
   | { type: 'host:ssh-secrets'; secrets: SshSecretsPush }
   | { type: 'mcp-install-result'; callId: number; error: string | null }
   | { type: 'mcp-backup-key-result'; callId: number; error: string | null }

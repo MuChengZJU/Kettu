@@ -2,6 +2,10 @@
 
 import { HARNESS_IDS, type HarnessId } from '@shared/agents'
 
+import { validateRuleSets, type ApprovalRuleSets } from './approval-rules'
+
+import { DEFAULT_SMART, smartConfig, type SmartConfig } from './approval-provider'
+
 export type SessionOrigin = 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work'
 
 export type ApprovalAnswerActor =
@@ -16,6 +20,9 @@ export type ApprovalAuditStage =
   | 'withdrawn'
   | 'cancelled'
   | 'timed_out'
+  | 'tier1_scored'
+  | 'tier2_scored'
+  | 'shadow_scored'
   | 'shadow_evaluated'
 
 export type RedlineCode =
@@ -28,6 +35,9 @@ export type RedlineCode =
   | 'INCOMPLETE_OR_OPAQUE_EXECUTION'
 
 export interface ApprovalSettings {
+  shadowStartedAt?: number
+  smart: SmartConfig
+  rules: ApprovalRuleSets
   /** Master switch for the unified approval interceptor (default true). */
   enabled: boolean
   /** Global emergency override forcing manual confirmation for all tool calls (default false). */
@@ -54,6 +64,8 @@ export interface WelcomeApprovalInfo {
 export const MANAGED_APPROVAL_HARNESSES: readonly HarnessId[] = ['pi', 'antigravity', 'deepseek']
 
 export const DEFAULT_APPROVAL_SETTINGS: ApprovalSettings = {
+  smart: DEFAULT_SMART,
+  rules: { allow: [], deny: [], ask: [] },
   enabled: true,
   forceManualAll: false,
   managedHarnesses: ['pi', 'antigravity', 'deepseek'],
@@ -106,16 +118,43 @@ export function normalizeApprovalSettings(raw: unknown): ApprovalSettings {
   if (!isRecord(raw)) {
     return {
       ...DEFAULT_APPROVAL_SETTINGS,
+      smart: smartConfig({}),
+      rules: { allow: [], deny: [], ask: [] },
       managedHarnesses: [...DEFAULT_APPROVAL_SETTINGS.managedHarnesses],
       trustedMcpServers: [...DEFAULT_APPROVAL_SETTINGS.trustedMcpServers],
       allowedCommandPrefixes: [...DEFAULT_APPROVAL_SETTINGS.allowedCommandPrefixes],
       forceAskPatterns: [...DEFAULT_APPROVAL_SETTINGS.forceAskPatterns],
     }
   }
+  let smart = smartConfig({})
+  let smartError = false
+  try {
+    smart = smartConfig(raw.smart)
+  } catch {
+    smartError = true
+  }
+  const ruleError = smartError || (raw.rules !== undefined && validateRuleSets(raw.rules))
+  const rules = !ruleError && isRecord(raw.rules) ? raw.rules : {}
   return {
-    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_APPROVAL_SETTINGS.enabled,
-    forceManualAll:
-      typeof raw.forceManualAll === 'boolean'
+    ...(typeof raw.shadowStartedAt === 'number' &&
+    Number.isSafeInteger(raw.shadowStartedAt) &&
+    raw.shadowStartedAt > 0
+      ? { shadowStartedAt: raw.shadowStartedAt }
+      : {}),
+    smart,
+    rules: {
+      allow: normalizeStringList(rules.allow, []),
+      deny: normalizeStringList(rules.deny, []),
+      ask: normalizeStringList(rules.ask, []),
+    },
+    enabled: ruleError
+      ? true
+      : typeof raw.enabled === 'boolean'
+        ? raw.enabled
+        : DEFAULT_APPROVAL_SETTINGS.enabled,
+    forceManualAll: ruleError
+      ? true
+      : typeof raw.forceManualAll === 'boolean'
         ? raw.forceManualAll
         : DEFAULT_APPROVAL_SETTINGS.forceManualAll,
     managedHarnesses: normalizeHarnesses(
@@ -155,6 +194,8 @@ export function mergeApprovalSettings(
   return normalizeApprovalSettings({
     ...base,
     ...patch,
+    smart: smartConfig(patch.smart, base.smart),
+    rules: { ...base.rules, ...patch.rules },
   })
 }
 

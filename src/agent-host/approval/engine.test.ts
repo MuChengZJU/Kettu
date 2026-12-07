@@ -6,7 +6,9 @@ import { KETTU_ALLOW_SESSION_OPTION_ID } from '@shared/permission-modes'
 import type { PermissionOption } from '@shared/thread'
 import { SESSION_ALLOW_OPTION_ID } from '../acp/agy-auto-policy'
 import { ApprovalAuditLog, type AuditWriter } from './audit'
-import { ApprovalEngine, type DecisionProvider } from './engine'
+import { DEFAULT_SMART } from '@shared/approval-provider'
+import { DecisionCoordinator } from './decision-coordinator'
+import { ApprovalEngine } from './engine'
 import { buildApprovalFacts } from './facts'
 
 const tempDirs: string[] = []
@@ -172,16 +174,105 @@ describe('ApprovalEngine', () => {
     expect(res.explanation).toContain('审计日志写入异常')
   })
 
-  it('runs shadow DecisionProvider without auto-allowing and records shadow_evaluated', async () => {
+  it.each([true, false])(
+    'restricts active fallback only for injection risk (%s)',
+    async (injected) => {
+      const cwd = await makeTempDir()
+      const coordinator = new DecisionCoordinator(
+        () => ({ byId: {}, version: 1 }),
+        async () => ({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  decision: 'ask',
+                  confidence: 0.9,
+                  injection_risk: injected ? 1 : 0,
+                  reason: 'test',
+                }),
+              },
+            },
+          ],
+        }),
+      )
+      const engine = new ApprovalEngine({
+        coordinator,
+        audit: new ApprovalAuditLog({ dirPath: cwd }),
+        settings: {
+          shadowStartedAt: Date.now() - 2 * 86400000,
+          smart: {
+            ...DEFAULT_SMART,
+            shadowMode: false,
+            tier1: { ...DEFAULT_SMART.tier1, enabled: true, protocol: 'openai_chat' },
+          },
+        },
+      })
+      const facts = await buildApprovalFacts({
+        harness: 'pi',
+        agentId: 'pi',
+        sessionId: 's',
+        origin: 'bot_work',
+        toolCallId: 'call',
+        rawToolName: 'bash',
+        effectKind: 'execute',
+        cwd,
+        commands: ['npm publish'],
+      })
+      const result = await engine.evaluate({
+        requestId: 'r',
+        hostId: 'local',
+        interactive: false,
+        headless: false,
+        facts,
+        options: STANDARD_OPTIONS,
+        ceiling: { mode: 'default', scopeActive: false, withinScope: true },
+        safeTemp: { cwd },
+      })
+      expect(result).toMatchObject({
+        kind: 'ask_user',
+        manualOnce: injected,
+        allowedActors: injected ? ['user'] : expect.arrayContaining(['relay', 'bot']),
+        allowSessionOption: !injected,
+        allowBatchAutoResolve: !injected,
+      })
+    },
+  )
+  it('defers shadow scoring until the manual card is published and correlates its audit', async () => {
     const dir = await makeTempDir()
     const audit = new ApprovalAuditLog({ dirPath: dir })
-    const provider: DecisionProvider = {
-      mode: 'shadow',
-      async decide() {
-        return { kind: 'allow', tier: 'jev_fast', confidence: 0.95, reason: 'looks fine' }
+    let posts = 0
+    const coordinator = new DecisionCoordinator(
+      () => ({ byId: {}, version: 1 }),
+      async () => {
+        posts++
+        return {
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  decision: 'allow',
+                  confidence: 0.95,
+                  injection_risk: 0.01,
+                  reason: 'test',
+                }),
+              },
+            },
+          ],
+        }
       },
-    }
-    const engine = new ApprovalEngine({ audit, decisionProvider: provider })
+    )
+    const engine = new ApprovalEngine({
+      audit,
+      coordinator,
+      settings: {
+        smart: {
+          ...DEFAULT_SMART,
+          tier1: { ...DEFAULT_SMART.tier1, enabled: true, protocol: 'openai_chat' },
+        },
+      },
+    })
     const facts = await buildApprovalFacts({
       harness: 'pi',
       agentId: 'pi',
@@ -205,7 +296,10 @@ describe('ApprovalEngine', () => {
       safeTemp: { cwd: dir },
     })
     expect(res.kind).toBe('ask_user')
+    expect(posts).toBe(0)
+    if (res.kind !== 'ask_user') throw Error('Expected manual approval')
+    expect(await res.shadow?.()).toMatchObject({ verdict: 'allow', tier: 'tier1' })
     const events = await audit.readRecent(10)
-    expect(events.some((e) => e.stage === 'shadow_evaluated')).toBe(true)
+    expect(events.some((e) => e.stage === 'shadow_scored' && e.requestId === 'r-shadow')).toBe(true)
   })
 })

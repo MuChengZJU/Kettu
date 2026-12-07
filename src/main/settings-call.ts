@@ -62,7 +62,8 @@ export function answerSettingsCall(
     if (!applied.added && !applied.alreadyPresent) {
       return { error: 'Invalid approval grant value.' }
     }
-    const patch = { approval: applied.settings }
+    const field = grant.kind === 'mcp_server' ? 'trustedMcpServers' : 'allowedCommandPrefixes'
+    const patch = { approval: { [field]: applied.settings[field] } }
     if (applied.added) {
       try {
         owner.settings.update(patch)
@@ -86,7 +87,7 @@ export function answerSettingsCall(
         (error) => {
           if (applied.added) {
             try {
-              owner.settings.update({ approval: current })
+              owner.settings.update({ approval: { [field]: current[field] } })
             } catch {
               // Best-effort rollback on flush failure.
             }
@@ -98,6 +99,8 @@ export function answerSettingsCall(
     return finalize()
   }
   if (call.kind === 'change') {
+    if (isRecord(call.patch) && 'approval' in call.patch)
+      return { error: 'Only the host administrator can change approval policy.' }
     try {
       owner.settings.update(call.patch, { plugins: call.plugins === true })
     } catch (error) {

@@ -92,6 +92,7 @@ export const SESSION_SCOPE_FEATURE = 'session-scope'
 /**
  * The welcome's feature of a host running the unified approval interceptor engine.
  */
+export const APPROVAL_V3_FEATURE = 'approval-v3'
 export const APPROVAL_ENGINE_FEATURE = 'approval-engine'
 
 /**

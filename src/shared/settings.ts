@@ -1,3 +1,4 @@
+import type { TierConfig } from './approval-provider'
 import type { BrowserEngineMode, BrowserIdleDetachMode } from './browser'
 import type { ComputerUseSettings } from './computer-use'
 import { AUTOFIX_MAX_FAILURES } from './autofix'
@@ -723,7 +724,10 @@ export interface SettingsPatch {
   workflow?: Partial<SettingsFile['workflow']>
   startedSessions?: Partial<SettingsFile['startedSessions']>
   bots?: Partial<BotGlobalSettings>
-  approval?: Partial<ApprovalSettings>
+  approval?: Omit<Partial<ApprovalSettings>, 'rules' | 'smart' | 'shadowStartedAt'> & {
+    rules?: Partial<ApprovalSettings['rules']>
+    smart?: { shadowMode?: boolean; tier1?: Partial<TierConfig>; tier2?: Partial<TierConfig> }
+  }
   updates?: Partial<SettingsFile['updates']>
   privacy?: Partial<SettingsFile['privacy']>
   diagnostics?: Partial<SettingsFile['diagnostics']>
