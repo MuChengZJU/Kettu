@@ -14,7 +14,7 @@ import type { NotificationSoundScenario } from '@shared/notification-sounds'
 import type { RemoteSessionInspect, RemoteStarterRef } from '@shared/host-dispatch'
 import type { PermissionRelay } from '@shared/plugin-channels'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -325,6 +325,7 @@ import {
   type ReplacedValue,
 } from './agent-options'
 import {
+  antigravityPromptFrameBytes,
   blockBytes,
   embedFile,
   linkBlock,
@@ -15919,6 +15920,29 @@ export class SessionManager {
     }
   }
 
+  private fallbackSentDir: Promise<string> | null = null
+
+  private async ensureFallbackSentDir(): Promise<string> {
+    if (!this.fallbackSentDir) {
+      this.fallbackSentDir = mkdtemp(path.join(os.tmpdir(), 'kettu-sent-'))
+    }
+    return this.fallbackSentDir
+  }
+
+  private assertAntigravityWireBudget(
+    live: Live,
+    method: 'session/prompt' | '_session/steering',
+    wire: readonly PromptBlock[],
+  ): void {
+    if (harnessOf(live.record.agentId) !== 'antigravity') return
+    if (
+      antigravityPromptFrameBytes(method, live.record.acpSessionId, wire) >
+      ANTIGRAVITY_PROMPT_WIRE_BYTES
+    ) {
+      throw invalidParams(t('session.promptTooLarge'))
+    }
+  }
+
   private async writeSentBytes(
     live: Live,
     data: Uint8Array,
@@ -15926,7 +15950,8 @@ export class SessionManager {
     name?: string,
   ): Promise<string> {
     if (this.deps.attachments) return this.deps.attachments.sentBytes(data, mimeType, name)
-    const dir = path.join(os.tmpdir(), 'kettu-sent', live.id)
+    const root = await this.ensureFallbackSentDir()
+    const dir = path.join(root, live.id)
     const hash = createHash('sha256').update(data).digest('hex')
     const ext =
       name && /^\.[a-z0-9]{1,16}$/.test(path.extname(name).toLowerCase())
@@ -16467,6 +16492,7 @@ export class SessionManager {
     live.autoSteering = true
     try {
       const resolved = await this.resolveAttachments(live, item.content)
+      this.assertAntigravityWireBudget(live, '_session/steering', resolved.wire)
       // Ensure the prior reply segment is closed before starting the new user turn.
       if (live.turn && !live.turn.ended && !live.turn.settledByWait) {
         this.emitWaitingTurnEnd(live, live.turn, this.now())
@@ -16671,6 +16697,7 @@ export class SessionManager {
     }
     const fromWaiting = live.thread.session.waitingBackground === true
     const resolved = await this.resolveAttachments(live, item.content)
+    this.assertAntigravityWireBudget(live, '_session/steering', resolved.wire)
     if (fromWaiting && live.turn && !live.turn.ended && !live.turn.settledByWait) {
       this.emitWaitingTurnEnd(live, live.turn, this.now())
     }
@@ -17856,13 +17883,15 @@ export class SessionManager {
           wire = [{ type: 'text', text: `${botContext}\n\n` }, ...carried]
         }
       }
-      const attached = await this.pluginAttachments(live, turn, resolved.wire, wire)
+      const budgetWire = quotedBlock ? [...wire, quotedBlock] : wire
+      const attached = await this.pluginAttachments(live, turn, resolved.wire, budgetWire)
       if (turn.ended) return
       if (attached.length > 0) wire = [...wire, ...attached]
       // Someone else's message the owner replied to in a chat channel goes as data after theirs.
       if (quotedBlock) {
         wire = [...wire, quotedBlock]
       }
+      this.assertAntigravityWireBudget(live, 'session/prompt', wire)
       const entryId = turn.entryId
       const sent = (ref: string): void => {
         if (!entryId || live.thread.byId[entryId]?.kind !== 'user') return
@@ -23928,6 +23957,7 @@ export class SessionManager {
     const fromWaiting = live.thread.session.waitingBackground === true
     const wireContent = this.interSessionWireContent(batch)
     const resolved = await this.resolveAttachments(live, wireContent)
+    this.assertAntigravityWireBudget(live, '_session/steering', resolved.wire)
     if (!live.turn || live.turn.ended || !live.connection) return 'promptRequired'
     if (fromWaiting && !live.turn.settledByWait) {
       this.emitWaitingTurnEnd(live, live.turn, this.now())
@@ -26796,6 +26826,11 @@ export class SessionManager {
    * first message not sent yet waits in its queue. No checkpoint follows.
    */
   shutdown(): void {
+    if (this.fallbackSentDir) {
+      const pendingDir = this.fallbackSentDir
+      this.fallbackSentDir = null
+      void pendingDir.then((dir) => rm(dir, { recursive: true, force: true }).catch(() => {}))
+    }
     this.syncRunningSnapshot({ gracefulShutdown: true })
     this.stopRunningHeartbeat()
     this.stopped = true
