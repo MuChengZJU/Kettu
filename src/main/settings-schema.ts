@@ -2,6 +2,7 @@ import type { McpConfigSource } from '@shared/mcp-discovery'
 // Pure validation and merging of settings.json and of the renderer's patches.
 
 import { isStartMode, START_MODE_CHARS, takesStartMode } from '@shared/agents'
+import { normalizeApprovalSettings } from '@shared/approval'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from '@shared/autofix'
 import { BROWSER_ENGINE_MODES, BROWSER_IDLE_DETACH_MODES } from '@shared/browser'
 import {
@@ -522,6 +523,33 @@ const SECTION_FIELDS = {
         ? null
         : `${path} must be an integer between ${BOT_GLOBAL_CONCURRENT_MIN} and ${BOT_GLOBAL_CONCURRENT_MAX}`,
     allowAgentHandoff: isBoolean,
+  },
+  approval: {
+    enabled: isBoolean,
+    forceManualAll: isBoolean,
+    managedHarnesses: (value: unknown, path: string): string | null =>
+      Array.isArray(value) &&
+      value.every(
+        (item) => typeof item === 'string' && (HARNESS_IDS as readonly string[]).includes(item),
+      )
+        ? null
+        : `${path} must be an array of known harness ids`,
+    trustedMcpServers: (value: unknown, path: string): string | null =>
+      Array.isArray(value) && value.length <= 200 && value.every((item) => typeof item === 'string')
+        ? null
+        : `${path} must be an array of strings`,
+    allowedCommandPrefixes: (value: unknown, path: string): string | null =>
+      Array.isArray(value) && value.length <= 200 && value.every((item) => typeof item === 'string')
+        ? null
+        : `${path} must be an array of strings`,
+    forceAskPatterns: (value: unknown, path: string): string | null =>
+      Array.isArray(value) && value.length <= 200 && value.every((item) => typeof item === 'string')
+        ? null
+        : `${path} must be an array of strings`,
+    explanationTemplate: (value: unknown, path: string): string | null =>
+      typeof value === 'string' && value.length <= 400
+        ? null
+        : `${path} must be a string up to 400 characters`,
   },
   computerUse: {
     enabled: isBoolean,
@@ -2446,6 +2474,7 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     workflow: structuredClone(settings.workflow),
     startedSessions: { ...settings.startedSessions },
     bots: { ...(settings.bots ?? DEFAULT_BOT_GLOBAL_SETTINGS) },
+    approval: normalizeApprovalSettings(settings.approval),
     usage: {
       fromComputer: settings.usage.fromComputer,
     },
@@ -2491,6 +2520,7 @@ const HOST_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   'workflow',
   'startedSessions',
   'bots',
+  'approval',
   'usage',
   'computerUse',
   'cloud',

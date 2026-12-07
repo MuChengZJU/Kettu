@@ -627,3 +627,80 @@ export async function buildApprovalFacts(input: BuildApprovalFactsInput): Promis
 
   return deepFreeze(facts)
 }
+
+/**
+ * Extracts commands, file paths, and URLs from an untrusted tool rawInput record
+ * (used by ACP v1, ACP v2, and DSH adapters prior to display truncation).
+ */
+export function extractToolInputSignals(
+  rawToolName: string,
+  effectKind: ApprovalEffectKind,
+  rawInput: Record<string, unknown> | null,
+  extraLocations?: readonly string[],
+): {
+  commands: (string | readonly string[])[]
+  readPaths: string[]
+  writePaths: string[]
+  deletePaths: string[]
+  urls: string[]
+} {
+  const commands: (string | readonly string[])[] = []
+  const readPaths: string[] = []
+  const writePaths: string[] = []
+  const deletePaths: string[] = []
+  const urls: string[] = []
+
+  const pushPath = (raw: unknown): void => {
+    const s = asString(raw)
+    if (!s) return
+    if (effectKind === 'delete') deletePaths.push(s)
+    else if (effectKind === 'write') writePaths.push(s)
+    else if (effectKind === 'read' || effectKind === 'search') readPaths.push(s)
+    else if (/(?:write|edit|replace|create|patch|save)/i.test(rawToolName)) writePaths.push(s)
+    else if (/(?:delete|remove|unlink|rm)/i.test(rawToolName)) deletePaths.push(s)
+    else readPaths.push(s)
+  }
+
+  if (rawInput) {
+    // Commands
+    for (const key of ['command', 'CommandLine', 'cmd', 'script']) {
+      const val = rawInput[key]
+      if (typeof val === 'string' && val.trim()) {
+        commands.push(val.trim())
+      } else if (Array.isArray(val) && val.every((x) => typeof x === 'string')) {
+        commands.push(val as string[])
+      }
+    }
+
+    // Paths
+    for (const key of [
+      'path',
+      'file_path',
+      'filePath',
+      'Path',
+      'TargetFile',
+      'AbsolutePath',
+      'SearchPath',
+      'DirectoryPath',
+      'target',
+      'destination',
+    ]) {
+      pushPath(rawInput[key])
+    }
+    if (Array.isArray(rawInput.paths)) {
+      for (const p of rawInput.paths) pushPath(p)
+    }
+
+    // URLs
+    for (const key of ['url', 'Url', 'uri', 'href']) {
+      const u = asString(rawInput[key])
+      if (u) urls.push(u)
+    }
+  }
+
+  if (extraLocations) {
+    for (const loc of extraLocations) pushPath(loc)
+  }
+
+  return { commands, readPaths, writePaths, deletePaths, urls }
+}

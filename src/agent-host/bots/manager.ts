@@ -503,6 +503,7 @@ export interface BotSessionBridge {
     requestId: string,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
+    actor?: 'user' | 'bot',
   ): Promise<NonNullable<ToolEntry['permissionResult']>>
   /** Lists currently pending permission snapshots on a local Bot work session. */
   pendingWorkPermissions?(workSessionId: string): BotWorkPermissionSnapshot[]
@@ -3729,7 +3730,11 @@ export class BotManager {
     this.workPermissions.set(key, tracked)
 
     const rounds = this.unattendedRounds.get(bot.id) ?? 0
-    if (bot.paused || rounds >= bot.limits.maxUnattendedRounds) {
+    if (
+      snapshot.permission.manualOnce === true ||
+      bot.paused ||
+      rounds >= bot.limits.maxUnattendedRounds
+    ) {
       await this.escalateTrackedPermission(tracked)
       return
     }
@@ -3821,7 +3826,7 @@ export class BotManager {
       }
     }
 
-    const result = await this.forwardWorkPermissionAnswer(tracked, params.answer)
+    const result = await this.forwardWorkPermissionAnswer(tracked, params.answer, undefined, 'bot')
     await this.onWorkPermissionSettled(params.workSessionId, params.requestId, result)
     return {
       message: `Answered request ${params.requestId} in work session ${params.workSessionId}.`,
@@ -3892,7 +3897,7 @@ export class BotManager {
       await this.persistRequests()
       this.emitRequest(req)
     }
-    const result = await this.forwardWorkPermissionAnswer(tracked, answer, device)
+    const result = await this.forwardWorkPermissionAnswer(tracked, answer, device, 'user')
     await this.onWorkPermissionSettled(tracked.workSessionId, requestId, result)
     return result
   }
@@ -4080,6 +4085,7 @@ export class BotManager {
     tracked: TrackedWorkPermission,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
+    actor: 'user' | 'bot' = 'bot',
   ): Promise<NonNullable<ToolEntry['permissionResult']>> {
     if (tracked.targetHostId === null) {
       if (!this.deps.sessions.respondWorkPermission) {
@@ -4090,6 +4096,7 @@ export class BotManager {
         tracked.snapshot.requestId,
         answer,
         device,
+        actor,
       )
     }
     const res = await this.callRemote({
@@ -4098,6 +4105,8 @@ export class BotManager {
       sessionId: tracked.workSessionId,
       requestId: tracked.snapshot.requestId,
       answer,
+      actor,
+      ...(device ? { device } : {}),
     })
     if (!res.ok) {
       throw new HostError('unavailable', res.message)

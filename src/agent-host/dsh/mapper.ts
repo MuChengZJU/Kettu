@@ -45,14 +45,15 @@ function cut(text: string): string {
   return text.length > OUTPUT_LIMIT ? `…\n${text.slice(text.length - OUTPUT_LIMIT)}` : text
 }
 
-function parseArgs(text: string): Record<string, unknown> {
+function parseArgs(text: string): { args: Record<string, unknown>; valid: boolean } {
+  if (text.trim() === '') return { args: {}, valid: true }
   try {
     const value = JSON.parse(text) as unknown
     return typeof value === 'object' && value !== null && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : {}
+      ? { args: value as Record<string, unknown>, valid: true }
+      : { args: {}, valid: false }
   } catch {
-    return {}
+    return { args: {}, valid: false }
   }
 }
 
@@ -251,9 +252,11 @@ function planItems(todos: readonly TodoItem[]): PlanItem[] {
   }))
 }
 
-interface Call {
+export interface Call {
   name: string
   args: Record<string, unknown>
+  rawArguments: string
+  argsValid: boolean
 }
 
 interface Job {
@@ -451,8 +454,13 @@ export class SessionMapper {
   }
 
   private toolCall(ctx: MapperContext, out: MapperOutput, data: EventData['tool/call']): void {
-    const args = parseArgs(data.arguments)
-    this.calls.set(data.callId, { name: data.name, args })
+    const { args, valid } = parseArgs(data.arguments)
+    this.calls.set(data.callId, {
+      name: data.name,
+      args,
+      rawArguments: data.arguments,
+      argsValid: valid,
+    })
     if (hidden(data.name) || SUBAGENT_TOOLS.has(data.name)) return
     const id = `t:${data.callId}`
     if (ctx.thread.byId[id]) return

@@ -1386,8 +1386,10 @@ async function start(): Promise<void> {
         })
       }
       if (call.kind === 'respond_permission') {
+        const targetHost = remoteHost.hosts?.find((h) => h.id === call.hostId)
         return await respondRemoteBotPermission({
           call,
+          host: targetHost,
           callHost: (hostId, method, payload) => hostSessions.call(hostId, method, payload),
         })
       }

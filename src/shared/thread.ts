@@ -2201,7 +2201,9 @@ export interface ToolEntry {
     | {
         optionId: string
         kind: PermissionKind
-        by?: 'routine' | 'task' | 'bot'
+        by?: 'routine' | 'task' | 'bot' | 'policy'
+        policyNote?: string
+        ruleId?: string
         device?: FromDevice
         // A plugin relayed the answer, which the user gave where `from` says
         relayed?: { plugin: string; from: string | null }
@@ -2264,6 +2266,12 @@ export interface PendingPermission {
   risk?: 'safe' | 'risky' | 'destructive'
   /** 主进程给出的拦截原因说明（例如 Auto 模式下解释为何需要确认）。 */
   reason?: string
+  /** True when L3 hard redline matched: must be confirmed manually once by the user. */
+  manualOnce?: true
+  /** Rule identifier that triggered the prompt. */
+  ruleId?: string
+  /** Policy version active when this prompt was created. */
+  policyVersion?: number
 }
 
 export interface PermissionOption {

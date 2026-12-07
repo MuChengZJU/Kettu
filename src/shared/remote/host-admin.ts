@@ -17,6 +17,7 @@ import {
   type SettingsFile,
   type SettingsPatch,
 } from '../settings'
+import { normalizeApprovalSettings } from '../approval'
 import type {
   ShareAccess,
   SharingConnectResult,
@@ -87,6 +88,7 @@ export const HOST_SETTING_KEYS = {
   updates: 'all',
   diagnostics: 'all',
   computerUse: 'all',
+  approval: 'all',
   usage: ['fromComputer'],
   remote: ['name', 'relayRegions'],
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
@@ -185,6 +187,8 @@ export interface HostSettingsPart {
    * 主机的 Computer use 设置；在旧版主机或不支持桌面控制的无头 daemon 上缺省为关闭。
    */
   computerUse?: SettingsFile['computerUse']
+  /** Unified approval interceptor settings; absent from older hosts. */
+  approval?: SettingsFile['approval']
 }
 
 type Keys = 'all' | readonly string[]
@@ -340,6 +344,10 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
     }
     if (section === 'computerUse') {
       next.computerUse = computerUseOf(value as HostSettingsPart['computerUse'] | undefined)
+      continue
+    }
+    if (section === 'approval') {
+      next.approval = normalizeApprovalSettings(value)
       continue
     }
     if (keys === 'all') {

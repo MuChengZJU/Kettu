@@ -5,12 +5,18 @@ import { describe, expect, it, vi } from 'vitest'
 import { countHostWorkingSessions } from '@shared/bots'
 import { PortRequestError } from '@shared/port-rpc'
 import type { HostStatus } from '@shared/remote/hosts'
-import { LOAD_FEATURE, SESSION_SCOPE_FEATURE } from '@shared/remote/protocol'
+import {
+  APPROVAL_ENGINE_FEATURE,
+  LOAD_FEATURE,
+  SESSION_SCOPE_FEATURE,
+} from '@shared/remote/protocol'
 import {
   checkRemoteBotFolder,
   deleteRemoteBotSession,
   dispatchRemoteBotSession,
   listRemoteBotTargets,
+  remoteHostSupportsApprovalEngine,
+  respondRemoteBotPermission,
   stopRemoteBotSession,
   type BotDispatchRemoteCall,
 } from './bot-remote-dispatch'
@@ -594,5 +600,71 @@ describe('remote host displayName formatting in Bot dispatch and folder checks',
       expect(data.reason).toContain('"Build Box"')
       expect(data.reason).not.toContain('DESKTOP-RAW')
     }
+  })
+})
+
+describe('respondRemoteBotPermission mixed-version compatibility', () => {
+  it('sends legacy payload without actor/answeredByDevice to unupgraded remote hosts', async () => {
+    const legacyHost = makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE])
+    expect(remoteHostSupportsApprovalEngine(legacyHost)).toBe(false)
+
+    const calls: { method: string; payload: unknown }[] = []
+    const res = await respondRemoteBotPermission({
+      call: {
+        kind: 'respond_permission',
+        hostId: legacyHost.id,
+        sessionId: 'ws-1',
+        requestId: 'req-1',
+        answer: { optionId: 'allow-once' },
+        actor: 'user',
+        device: { id: 'dev-1', name: 'MacBook' },
+      },
+      host: legacyHost,
+      callHost: async (_hostId, method, payload) => {
+        calls.push({ method, payload })
+        return { permissionResult: { optionId: 'allow-once', kind: 'allow_once' } }
+      },
+    })
+
+    expect(res.ok).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.method).toBe('sessions.toolRespondPermission')
+    expect(calls[0]!.payload).toEqual({
+      sessionId: 'ws-1',
+      requestId: 'req-1',
+      optionId: 'allow-once',
+    })
+  })
+
+  it('includes actor and answeredByDevice for hosts advertising APPROVAL_ENGINE_FEATURE', async () => {
+    const upgradedHost = makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE, APPROVAL_ENGINE_FEATURE])
+    expect(remoteHostSupportsApprovalEngine(upgradedHost)).toBe(true)
+
+    const calls: { method: string; payload: unknown }[] = []
+    const res = await respondRemoteBotPermission({
+      call: {
+        kind: 'respond_permission',
+        hostId: upgradedHost.id,
+        sessionId: 'ws-1',
+        requestId: 'req-1',
+        answer: { optionId: 'allow-once' },
+        actor: 'user',
+        device: { id: 'dev-1', name: 'MacBook' },
+      },
+      host: upgradedHost,
+      callHost: async (_hostId, method, payload) => {
+        calls.push({ method, payload })
+        return { permissionResult: { optionId: 'allow-once', kind: 'allow_once' } }
+      },
+    })
+
+    expect(res.ok).toBe(true)
+    expect(calls[0]!.payload).toEqual({
+      sessionId: 'ws-1',
+      requestId: 'req-1',
+      optionId: 'allow-once',
+      actor: 'user',
+      answeredByDevice: { id: 'dev-1', name: 'MacBook' },
+    })
   })
 })

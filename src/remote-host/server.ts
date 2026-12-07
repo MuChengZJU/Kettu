@@ -62,6 +62,7 @@ import { pairingCode } from '@shared/remote/pairing'
 import { bytesOf, findPlaces, isBinary } from '@shared/remote/places'
 import {
   ACCOUNT_ATTACH_FEATURE,
+  APPROVAL_ENGINE_FEATURE,
   BACKGROUND_PACE_MS,
   BACKGROUND_RESUME_MS,
   BROWSER_FEATURE,
@@ -1673,6 +1674,7 @@ class DeviceSession {
         TOOL_OUTPUT_APPEND_FEATURE,
         SESSION_LIST_DELTA_FEATURE,
         SESSION_SCOPE_FEATURE,
+        APPROVAL_ENGINE_FEATURE,
         RESPONSE_STREAM_FEATURE,
         ...(this.version >= PUSH_VERSION && this.server.options.notifications?.()
           ? [PUSH_FEATURE, WEB_PUSH_FEATURE]

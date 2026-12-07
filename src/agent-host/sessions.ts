@@ -1,7 +1,11 @@
 // Live sessions: the authoritative thread state, prompts, permissions, cancellation, the
 // session lifecycle, sub-sessions, and the session index.
 
+import { normalizeApprovalSettings, type ApprovalAnswerActor } from '@shared/approval'
 import type { DeviceAccessAnswer, DeviceAccessDecision } from '@shared/device-agent'
+import type { ApprovalAuditLog } from './approval/audit'
+import type { ApprovalEngine } from './approval/engine'
+import type { ApprovalFacts } from './approval/facts'
 import type {
   GenUiAnswer,
   GenUiCreateRequest,
@@ -883,6 +887,12 @@ export interface SessionManagerDeps {
   platform: Platform
   /** Server-authoritative identity of this host, used for sub-session permission scope checks. */
   hostId?: string
+  /** User data directory root, used to protect Kettu's own credential files in redline checks. */
+  userDataPath?: string
+  /** Unified approval interceptor engine (optional for lightweight unit tests). */
+  approvalEngine?: ApprovalEngine
+  /** Append-only JSONL approval audit log. */
+  approvalAudit?: ApprovalAuditLog
   agents: AgentManager
   projects: Projects
   scratch: ScratchFolders
@@ -1187,6 +1197,14 @@ interface PendingRequest {
     allowOnceId: string
     action: SessionAlwaysAllowAction
   }
+  /** True when L3 hard redline matched: must be confirmed manually once by the user. */
+  manualOnce: boolean
+  /** Policy version active when this pending request was created. */
+  policyVersion: number
+  /** Audit id recorded when this request entered pending_approval (if any). */
+  auditId: string | null
+  /** Immutable approval facts captured at protocol decode time (if any). */
+  facts: ApprovalFacts | null
   answer(answer: PermissionAnswer): void
 }
 
@@ -7117,10 +7135,11 @@ export class SessionManager {
     requestId: string,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
+    actor: 'user' | 'bot' = 'bot',
   ): Promise<NonNullable<ToolEntry['permissionResult']>> {
     const live = this.live.get(sessionId)
     const toolEntryId = live?.permissions.get(requestId)?.toolEntryId ?? null
-    await this.respond(sessionId, requestId, answer, device)
+    await this.respond(sessionId, requestId, answer, device, undefined, actor)
     const entry = toolEntryId ? this.live.get(sessionId)?.thread.byId[toolEntryId] : undefined
     if (entry?.kind === 'tool' && entry.permissionResult) return entry.permissionResult
     if ('optionId' in answer) {
@@ -8689,6 +8708,13 @@ export class SessionManager {
       }),
       apply: (output) => this.applyOutput(live, output),
       requestPermission: (request, signal) => this.requestPermission(live, request, signal),
+      isApprovalManaged: () => this.isApprovalManaged(record.agentId),
+      approvalMeta: () => ({
+        agentId: record.agentId,
+        origin: record.origin,
+        rootSessionId: live.record.parentId ?? live.id,
+        cwd: workDir(record),
+      }),
       hasPermissionPlugins: () =>
         Boolean(
           this.deps.plugins?.wants('session.permissionRequested') && live.record.origin === 'user',
@@ -8944,7 +8970,14 @@ export class SessionManager {
       (this.live.get(sessionId)?.routineScope ?? null) !== null
         ? { enforcePermissions: true }
         : {}),
+      ...(this.isApprovalManaged(record.agentId) ? { approvalManaged: true } : {}),
     }
+  }
+
+  private isApprovalManaged(agentId: AgentId): boolean {
+    if (!this.deps.approvalEngine) return false
+    const approval = normalizeApprovalSettings(this.deps.settings().approval)
+    return approval.enabled && approval.managedHarnesses.includes(harnessOf(agentId))
   }
 
   /**
@@ -20953,7 +20986,11 @@ export class SessionManager {
     } else if (permission.elicitation) {
       reason = 'elicitation'
       requiresUser = true
-    } else if (permission.risky || (permission.risk && permission.risk !== 'safe')) {
+    } else if (
+      permission.manualOnce === true ||
+      permission.risky ||
+      (permission.risk && permission.risk !== 'safe')
+    ) {
       reason = 'risky'
       requiresUser = true
     } else {
@@ -21125,87 +21162,205 @@ export class SessionManager {
     )
   }
 
-  private askPermission(
+  private currentSessionMode(live: Live): string | null {
+    const modeOption = live.thread.session.config.find(
+      (opt) => opt.category === 'mode' || opt.id === 'mode',
+    )
+    return typeof modeOption?.value === 'string' ? modeOption.value : null
+  }
+
+  private async askPermission(
     live: Live,
     request: PermissionRequest,
     signal: AbortSignal,
   ): Promise<PermissionAnswer> {
-    // Scoped sessions (a Routine's first turn, a Bot's sessions, a task's) answer within their
-    // scope; anything outside it waits for the user.
-    const scopeActive =
-      live.routineScope !== null && (live.record.origin !== 'routine' || !live.routineTurnEnded)
-    if (scopeActive) {
-      const optionId = this.routineAnswer(live, live.routineScope!, request)
-      if (optionId !== null) {
-        // A Bot's sessions, and its turn in one of the user's own, run within the Bot's level;
-        // a task's sessions, AutoFix's included, within the task's.
-        const by =
-          live.record.origin === 'bot_work' || live.record.origin === 'bot_main' || live.botTurn
-            ? 'bot'
-            : live.record.origin === 'task'
-              ? 'task'
-              : 'routine'
-        this.emit(live, [
-          {
-            op: 'entry.update',
-            id: request.toolEntryId,
-            changes: {
-              permission: null,
-              permissionResult: { optionId, kind: 'allow_once', by },
-            },
-          },
-        ])
-        this.touch(live.id)
-        return Promise.resolve({ optionId })
-      }
-    }
-    // A step answers inside its scope until it reports; anything else waits for the user.
-    if (live.record.origin === 'task' && this.deps.task?.current?.working(live.id)) {
-      const optionId = this.stepAnswer(live, request)
-      if (optionId !== null) {
-        this.emit(live, [
-          {
-            op: 'entry.update',
-            id: request.toolEntryId,
-            changes: {
-              permission: null,
-              permissionResult: { optionId, kind: 'allow_once', by: 'task' },
-            },
-          },
-        ])
-        this.touch(live.id)
-        return Promise.resolve({ optionId })
-      }
-    }
-    // Session-scoped auto-allow for Kettu-gated Pi workflow step sessions (enabled via task
-    // Full access or clicking "Always allow in this session"). Never auto-approves plans,
-    // questions, MCP elicitations, non-blocking cards, or destructive requests.
-    const gateEntry = live.thread.byId[request.toolEntryId]
+    const preAsked = live.thread.byId[request.toolEntryId]
+    const isInteractive = Boolean(
+      request.questions ||
+      request.plan !== undefined ||
+      request.elicitation ||
+      (preAsked?.kind === 'tool' && preAsked.question !== undefined),
+    )
+
+    // Insertion Point 1: Unified approval interceptor for managed harnesses.
+    let approvalAsk: {
+      manualOnce: boolean
+      risk: 'safe' | 'risky' | 'destructive'
+      ruleId: string
+      explanation: string
+      filteredOptions: PermissionOption[]
+      allowSessionOption: boolean
+      policyVersion: number
+    } | null = null
+
     if (
-      live.sessionAlwaysAllow &&
-      live.routineScope === null &&
-      live.record.origin === 'task' &&
-      request.plan === undefined &&
-      !request.elicitation &&
-      !request.questions &&
-      !request.nonBlocking &&
-      !(gateEntry?.kind === 'tool' && gateEntry.question !== undefined) &&
-      request.risk !== 'destructive'
+      !isInteractive &&
+      this.deps.approvalEngine &&
+      request.facts &&
+      this.isApprovalManaged(live.record.agentId)
     ) {
-      const allowOnce = request.options.find((option) => option.kind === 'allow_once')
-      if (allowOnce) {
+      const scopeActive =
+        live.routineScope !== null && (live.record.origin !== 'routine' || !live.routineTurnEnded)
+      const taskStepActive =
+        live.record.origin === 'task' && Boolean(this.deps.task?.current?.working(live.id))
+      const anyScopeActive = scopeActive || taskStepActive
+      const scopeAllowed = scopeActive
+        ? this.routineAnswer(live, live.routineScope!, request) !== null
+        : taskStepActive
+          ? this.stepAnswer(live, request) !== null
+          : true
+      const scopeBy: 'routine' | 'task' | 'bot' =
+        live.record.origin === 'bot_work' || live.record.origin === 'bot_main' || live.botTurn
+          ? 'bot'
+          : live.record.origin === 'task'
+            ? 'task'
+            : 'routine'
+      const evalRequestId = `${this.requestPrefix}${this.requestCounter + 1}`
+      const evaluation = await this.deps.approvalEngine.evaluate({
+        requestId: evalRequestId,
+        hostId: this.deps.hostId ?? 'local',
+        interactive: false,
+        headless: this.autoFixSessions.has(live.id),
+        facts: request.facts,
+        options: request.options,
+        ceiling: {
+          mode: this.currentSessionMode(live),
+          scopeActive: anyScopeActive,
+          withinScope: scopeAllowed,
+          ...(anyScopeActive ? { scopeBy } : {}),
+        },
+        safeTemp: {
+          cwd: workDir(live.record),
+          userDataPath: this.deps.userDataPath ?? null,
+          platform: this.deps.platform,
+        },
+        ...(request.adapterCandidate ? { adapterCandidate: request.adapterCandidate } : {}),
+      })
+      if (evaluation.kind === 'auto_allow') {
         this.emit(live, [
           {
             op: 'entry.update',
             id: request.toolEntryId,
             changes: {
               permission: null,
-              permissionResult: { optionId: allowOnce.id, kind: 'allow_once', by: 'task' },
+              permissionResult: {
+                optionId: evaluation.optionId,
+                kind: 'allow_once',
+                by: evaluation.by,
+                ruleId: evaluation.ruleId,
+                policyNote: evaluation.summaryNote,
+              },
             },
           },
         ])
         this.touch(live.id)
-        return Promise.resolve({ optionId: allowOnce.id })
+        return { optionId: evaluation.optionId }
+      }
+      if (evaluation.kind === 'auto_deny') {
+        this.emit(live, [
+          {
+            op: 'entry.update',
+            id: request.toolEntryId,
+            changes: {
+              permission: null,
+              permissionResult: evaluation.optionId
+                ? {
+                    optionId: evaluation.optionId,
+                    kind: 'reject_once',
+                    by: 'policy',
+                    ruleId: evaluation.ruleId,
+                  }
+                : 'cancelled',
+            },
+          },
+        ])
+        this.touch(live.id)
+        return evaluation.optionId ? { optionId: evaluation.optionId } : 'cancelled'
+      }
+      if (evaluation.kind === 'ask_user') {
+        approvalAsk = evaluation
+      }
+    }
+
+    // Legacy scoped/auto-allow paths run only when the request was not already evaluated to ask_user by ApprovalEngine.
+    if (approvalAsk === null) {
+      // Scoped sessions (a Routine's first turn, a Bot's sessions, a task's) answer within their
+      // scope; anything outside it waits for the user.
+      const scopeActive =
+        live.routineScope !== null && (live.record.origin !== 'routine' || !live.routineTurnEnded)
+      if (scopeActive) {
+        const optionId = this.routineAnswer(live, live.routineScope!, request)
+        if (optionId !== null) {
+          // A Bot's sessions, and its turn in one of the user's own, run within the Bot's level;
+          // a task's sessions, AutoFix's included, within the task's.
+          const by =
+            live.record.origin === 'bot_work' || live.record.origin === 'bot_main' || live.botTurn
+              ? 'bot'
+              : live.record.origin === 'task'
+                ? 'task'
+                : 'routine'
+          this.emit(live, [
+            {
+              op: 'entry.update',
+              id: request.toolEntryId,
+              changes: {
+                permission: null,
+                permissionResult: { optionId, kind: 'allow_once', by },
+              },
+            },
+          ])
+          this.touch(live.id)
+          return { optionId }
+        }
+      }
+      // A step answers inside its scope until it reports; anything else waits for the user.
+      if (live.record.origin === 'task' && this.deps.task?.current?.working(live.id)) {
+        const optionId = this.stepAnswer(live, request)
+        if (optionId !== null) {
+          this.emit(live, [
+            {
+              op: 'entry.update',
+              id: request.toolEntryId,
+              changes: {
+                permission: null,
+                permissionResult: { optionId, kind: 'allow_once', by: 'task' },
+              },
+            },
+          ])
+          this.touch(live.id)
+          return { optionId }
+        }
+      }
+      // Session-scoped auto-allow for Kettu-gated Pi workflow step sessions (enabled via task
+      // Full access or clicking "Always allow in this session"). Never auto-approves plans,
+      // questions, MCP elicitations, non-blocking cards, or destructive requests.
+      const gateEntry = live.thread.byId[request.toolEntryId]
+      if (
+        live.sessionAlwaysAllow &&
+        live.routineScope === null &&
+        live.record.origin === 'task' &&
+        request.plan === undefined &&
+        !request.elicitation &&
+        !request.questions &&
+        !request.nonBlocking &&
+        !(gateEntry?.kind === 'tool' && gateEntry.question !== undefined) &&
+        request.risk !== 'destructive'
+      ) {
+        const allowOnce = request.options.find((option) => option.kind === 'allow_once')
+        if (allowOnce) {
+          this.emit(live, [
+            {
+              op: 'entry.update',
+              id: request.toolEntryId,
+              changes: {
+                permission: null,
+                permissionResult: { optionId: allowOnce.id, kind: 'allow_once', by: 'task' },
+              },
+            },
+          ])
+          this.touch(live.id)
+          return { optionId: allowOnce.id }
+        }
       }
     }
     // Headless AutoFix sessions have no interactive UI prompt; anything outside their workspace
@@ -21225,7 +21380,7 @@ export class SessionManager {
         },
       ])
       this.touch(live.id)
-      return Promise.resolve(deny ? { optionId: deny.id } : 'cancelled')
+      return deny ? { optionId: deny.id } : 'cancelled'
     }
     const requestId = `${this.requestPrefix}${++this.requestCounter}`
     const { elicitation } = request
@@ -21233,32 +21388,38 @@ export class SessionManager {
     const asked = live.thread.byId[request.toolEntryId]
     const heuristicRisky =
       asked?.kind === 'tool' && riskyRequest(asked.toolKind, asked.rawInput, request.shell)
-    const computedRisk = request.risk ?? (heuristicRisky ? 'risky' : 'safe')
+    const computedRisk = approvalAsk?.risk ?? request.risk ?? (heuristicRisky ? 'risky' : 'safe')
     const risky = computedRisk !== 'safe'
+    const manualOnce = approvalAsk?.manualOnce === true
+    const effectiveReason = approvalAsk?.explanation ?? request.reason
+    const baseOptions = approvalAsk ? approvalAsk.filteredOptions : request.options
     const isPlainToolRequest =
       !request.questions &&
       plan === null &&
       !elicitation &&
       !request.nonBlocking &&
       !(asked?.kind === 'tool' && asked.question !== undefined)
-    const sessionAllowAction = resolveSessionAlwaysAllowAction({
-      agentId: live.record.agentId,
-      origin: live.record.origin,
-      config: live.thread.session.config,
-      hasRoutineScope: live.routineScope !== null,
-      routineTurnEnded: live.routineTurnEnded,
-      isAutoFix: this.autoFixSessions.has(live.id),
-      isPlainToolRequest,
-      toolKind: asked?.kind === 'tool' ? asked.toolKind : undefined,
-      risk: computedRisk,
-      heuristicRisky,
-      options: request.options,
-      allowFullAccess: this.allowsAgentFullAccess(live.record.agentId),
-    })
+    const sessionAllowAction =
+      manualOnce || approvalAsk?.allowSessionOption === false
+        ? null
+        : resolveSessionAlwaysAllowAction({
+            agentId: live.record.agentId,
+            origin: live.record.origin,
+            config: live.thread.session.config,
+            hasRoutineScope: live.routineScope !== null,
+            routineTurnEnded: live.routineTurnEnded,
+            isAutoFix: this.autoFixSessions.has(live.id),
+            isPlainToolRequest,
+            toolKind: asked?.kind === 'tool' ? asked.toolKind : undefined,
+            risk: computedRisk,
+            heuristicRisky,
+            options: baseOptions,
+            allowFullAccess: this.allowsAgentFullAccess(live.record.agentId),
+          })
     const allowOnceForSession = sessionAllowAction
-      ? (request.options.find((option) => option.kind === 'allow_once') ?? null)
+      ? (baseOptions.find((option) => option.kind === 'allow_once') ?? null)
       : null
-    let options = request.options
+    let options = baseOptions
     if (sessionAllowAction && allowOnceForSession) {
       const modeChoiceName =
         sessionAllowAction.kind === 'mode'
@@ -21276,11 +21437,46 @@ export class SessionManager {
             ? t('permission.allowSessionMode', { mode: modeChoiceName })
             : t('permission.allowSessionDescription'),
       }
-      const nextOptions = [...request.options]
+      const nextOptions = [...baseOptions]
       const allowIdx = nextOptions.findIndex((option) => option.kind === 'allow_once')
       if (allowIdx >= 0) nextOptions.splice(allowIdx + 1, 0, sessionOption)
       else nextOptions.unshift(sessionOption)
       options = nextOptions
+    }
+    const policyVersion =
+      approvalAsk?.policyVersion ?? this.deps.approvalEngine?.getPolicyVersion() ?? 1
+    let pendingAuditId: string | null = null
+    if (this.deps.approvalAudit && request.facts) {
+      const rec = await this.deps.approvalAudit.record({
+        requestId,
+        stage: 'pending_approval',
+        policyVersion,
+        hostId: this.deps.hostId ?? 'local',
+        sessionId: request.facts.sessionId,
+        rootSessionId: request.facts.rootSessionId,
+        origin: request.facts.origin,
+        harness: request.facts.harness,
+        agentId: request.facts.agentId,
+        mode: this.currentSessionMode(live),
+        toolName: request.facts.rawToolName,
+        effectKind: request.facts.effectKind,
+        mcpServer: request.facts.mcp?.canonicalServer ?? null,
+        mcpTool: request.facts.mcp?.tool ?? null,
+        redactedTarget:
+          request.facts.commands[0]?.raw ??
+          request.facts.paths.delete[0]?.raw ??
+          request.facts.paths.write[0]?.raw ??
+          request.facts.paths.read[0]?.raw ??
+          request.facts.rawToolName,
+        decisionSource: approvalAsk?.ruleId ?? 'ask_user',
+        ruleId: approvalAsk?.ruleId ?? null,
+        redlineCode: null,
+        manualOnce,
+        actor: 'engine',
+        deviceId: null,
+        explanation: effectiveReason ?? null,
+      })
+      if (rec.ok) pendingAuditId = rec.event.auditId
     }
     return new Promise<PermissionAnswer>((resolve, reject) => {
       const onAbort = (): void => {
@@ -21300,6 +21496,10 @@ export class SessionManager {
         ...(sessionAllowAction && allowOnceForSession
           ? { sessionAllow: { allowOnceId: allowOnceForSession.id, action: sessionAllowAction } }
           : {}),
+        manualOnce,
+        policyVersion,
+        auditId: pendingAuditId,
+        facts: request.facts ?? null,
         answer: (answer) => {
           signal.removeEventListener('abort', onAbort)
           resolve(answer)
@@ -21323,8 +21523,11 @@ export class SessionManager {
               ...(plan ? { plan: { markdown: request.plan!, previous: plan.previous } } : {}),
               ...(elicitation ? { elicitation } : {}),
               risky,
-              ...(request.risk ? { risk: request.risk } : {}),
-              ...(request.reason ? { reason: request.reason } : {}),
+              ...(computedRisk ? { risk: computedRisk } : {}),
+              ...(effectiveReason ? { reason: effectiveReason } : {}),
+              ...(manualOnce ? { manualOnce: true as const } : {}),
+              ...(approvalAsk?.ruleId ? { ruleId: approvalAsk.ruleId } : {}),
+              ...(approvalAsk ? { policyVersion } : {}),
             },
             permissionResult: null,
             ...(plan ? { planVersion: plan.version } : {}),
@@ -21407,10 +21610,51 @@ export class SessionManager {
     live: Live,
     requestId: string,
     result: NonNullable<ToolEntry['permissionResult']>,
+    actor: ApprovalAnswerActor = 'user',
+    device?: FromDevice,
   ): void {
     const pending = live.permissions.get(requestId)
     if (!pending) return
     live.permissions.delete(requestId)
+    if (this.deps.approvalAudit && pending.facts) {
+      const stage =
+        result === 'withdrawn'
+          ? 'withdrawn'
+          : result === 'cancelled'
+            ? 'cancelled'
+            : result.kind === 'allow_once' || result.kind === 'allow_always'
+              ? 'manual_approved'
+              : 'manual_denied'
+      void this.deps.approvalAudit.record({
+        requestId,
+        stage,
+        policyVersion: pending.policyVersion,
+        hostId: this.deps.hostId ?? 'local',
+        sessionId: pending.facts.sessionId,
+        rootSessionId: pending.facts.rootSessionId,
+        origin: pending.facts.origin,
+        harness: pending.facts.harness,
+        agentId: pending.facts.agentId,
+        mode: this.currentSessionMode(live),
+        toolName: pending.facts.rawToolName,
+        effectKind: pending.facts.effectKind,
+        mcpServer: pending.facts.mcp?.canonicalServer ?? null,
+        mcpTool: pending.facts.mcp?.tool ?? null,
+        redactedTarget:
+          pending.facts.commands[0]?.raw ??
+          pending.facts.paths.delete[0]?.raw ??
+          pending.facts.paths.write[0]?.raw ??
+          pending.facts.paths.read[0]?.raw ??
+          pending.facts.rawToolName,
+        decisionSource: typeof result === 'string' ? result : result.optionId,
+        ruleId: typeof result === 'string' ? null : (result.ruleId ?? null),
+        redlineCode: null,
+        manualOnce: pending.manualOnce,
+        actor,
+        deviceId: device?.id ?? null,
+        explanation: null,
+      })
+    }
     if (live.thread.byId[pending.toolEntryId]) {
       this.emit(live, [
         {
@@ -21564,6 +21808,26 @@ export class SessionManager {
     }
   }
 
+  /** Insertion Point 2: Unified settlement guard enforcing manualOnce seal and actor boundaries. */
+  private verifyPendingAnswer(
+    pending: PendingRequest,
+    actor: ApprovalAnswerActor,
+    option: PermissionOption,
+  ): void {
+    if (!pending.manualOnce) return
+    const isAllow = option.kind === 'allow_once' || option.kind === 'allow_always'
+    if (isAllow && actor !== 'user') {
+      throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+    }
+    if (
+      option.id === KETTU_ALLOW_SESSION_OPTION_ID ||
+      option.kind === 'allow_always' ||
+      (option.kind !== 'allow_once' && option.kind !== 'reject_once')
+    ) {
+      throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+    }
+  }
+
   respond(
     sessionId: string,
     requestId: string,
@@ -21571,6 +21835,7 @@ export class SessionManager {
       { optionId: string; note?: string } | { answers: QuestionAnswer[] } | { values: FormValues },
     device?: FromDevice,
     relayed?: PermissionRelay,
+    actor: ApprovalAnswerActor = relayed ? 'relay' : 'user',
   ): void | Promise<void> {
     this.recordOf(sessionId)
     const live = this.live.get(sessionId)
@@ -21620,6 +21885,7 @@ export class SessionManager {
       const { optionId } = answer
       const option = pending.options.find((o) => o.id === optionId)
       if (!option) throw invalidParams(`${optionId} is not an option of request ${requestId}`)
+      this.verifyPendingAnswer(pending, actor, option)
       if (answer.note !== undefined && !option.note) {
         throw invalidParams(`${optionId} of request ${requestId} takes no note`)
       }
@@ -21648,7 +21914,7 @@ export class SessionManager {
         given = note ? { optionId, note } : { optionId }
       }
     }
-    this.settlePermission(live, requestId, result)
+    this.settlePermission(live, requestId, result, actor, device)
     live.answered.set(requestId, device ?? null)
     if (live.answered.size > ANSWERS_KEPT) {
       live.answered.delete(live.answered.keys().next().value!)
@@ -21771,11 +22037,15 @@ export class SessionManager {
     if (pending) {
       const option = pending.options.find((o) => o.id === optionId)
       const plain = !pending.questions && !pending.plan && !pending.elicitation
-      if (!plain || (option?.kind !== 'allow_once' && option?.kind !== 'reject_once')) {
+      if (
+        !plain ||
+        (option?.kind !== 'allow_once' && option?.kind !== 'reject_once') ||
+        (pending.manualOnce && option?.kind === 'allow_once')
+      ) {
         throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
       }
     }
-    this.respond(sessionId, requestId, { optionId }, undefined, relay)
+    this.respond(sessionId, requestId, { optionId }, undefined, relay, 'relay')
   }
 
   /**
@@ -22182,11 +22452,13 @@ export class SessionManager {
     target: Live,
     pending: PendingRequest,
   ): PermissionOption | null {
+    if (pending.manualOnce) return null
     if (pending.questions || pending.plan || pending.elicitation || pending.nonBlocking) {
       return null
     }
     const entry = target.thread.byId[pending.toolEntryId]
     if (entry?.kind === 'tool' && entry.question !== undefined) return null
+    if (entry?.kind === 'tool' && entry.permission?.risk === 'destructive') return null
     return pending.options.find((o) => o.kind === 'allow_once') ?? null
   }
 
@@ -22250,11 +22522,17 @@ export class SessionManager {
   private allowPendingForSessionGate(live: Live): void {
     let changed = false
     for (const [requestId, pending] of [...live.permissions]) {
+      if (pending.manualOnce) continue
       const entry = live.thread.byId[pending.toolEntryId]
       if (entry?.kind === 'tool' && entry.permission?.risk === 'destructive') continue
       const allow = this.autoAllowOptionForFullAccess(live, pending)
       if (!allow) continue
-      this.settlePermission(live, requestId, { optionId: allow.id, kind: allow.kind, by: 'task' })
+      this.settlePermission(
+        live,
+        requestId,
+        { optionId: allow.id, kind: allow.kind, by: 'task' },
+        'batch_session_gate',
+      )
       pending.answer({ optionId: allow.id })
       if (pending.outsideTurn) this.afterAnswer(live)
       changed = true
@@ -22270,9 +22548,15 @@ export class SessionManager {
     for (const target of this.fullAccessTargets(root)) {
       let changed = false
       for (const [requestId, pending] of [...target.permissions]) {
+        if (pending.manualOnce) continue
         const allow = this.autoAllowOptionForFullAccess(target, pending)
         if (!allow) continue
-        this.settlePermission(target, requestId, { optionId: allow.id, kind: allow.kind })
+        this.settlePermission(
+          target,
+          requestId,
+          { optionId: allow.id, kind: allow.kind },
+          'batch_full_access',
+        )
         pending.answer({ optionId: allow.id })
         if (pending.outsideTurn) this.afterAnswer(target)
         changed = true

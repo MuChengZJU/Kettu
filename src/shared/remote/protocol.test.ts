@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseClosing, parseHello, parseWelcome } from './protocol'
+import { APPROVAL_ENGINE_FEATURE, parseClosing, parseHello, parseWelcome } from './protocol'
 
 const HELLO = {
   type: 'hello',
@@ -66,6 +66,29 @@ describe('the closing for another account', () => {
     expect(parseClosing({ type: 'closing', reason: 'other_account' })).toEqual({
       type: 'closing',
       reason: 'other_account',
+    })
+  })
+})
+
+describe('welcome approval engine capability', () => {
+  it('parses optional approval metadata and stays compatible when absent', () => {
+    expect(parseWelcome(WELCOME)).not.toHaveProperty('approval')
+    const upgraded = parseWelcome({
+      ...WELCOME,
+      features: [APPROVAL_ENGINE_FEATURE],
+      approval: {
+        version: 1,
+        enabled: true,
+        policyVersion: 3,
+        managedHarnesses: ['pi', 'antigravity', 'deepseek', 'unknown-harness'],
+      },
+    })
+    expect(upgraded?.features).toContain(APPROVAL_ENGINE_FEATURE)
+    expect(upgraded?.approval).toEqual({
+      version: 1,
+      enabled: true,
+      policyVersion: 3,
+      managedHarnesses: ['pi', 'antigravity', 'deepseek'],
     })
   })
 })

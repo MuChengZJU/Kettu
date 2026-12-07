@@ -56,7 +56,17 @@ export function piMcpToolName(server: string, tool: string): string {
  * catalog lookup so deferred Kettu tools remain discoverable. Third-party MCP servers are never
  * auto-allowed.
  */
-export function piAutoAllowTools(servers: readonly McpServer[]): string[] {
+const APPROVAL_MANAGED_AUTO_ALLOW_TOOLS: ReadonlySet<string> = new Set([
+  PLAN_TOOL,
+  GUIDE_TOOL,
+  'read_artifact',
+  'list_artifacts',
+])
+
+export function piAutoAllowTools(
+  servers: readonly McpServer[],
+  options: { approvalManaged?: boolean } = {},
+): string[] {
   const taken = new Set<string>()
   const allowed = new Set<string>(['tool_search'])
   for (const server of servers) {
@@ -64,7 +74,9 @@ export function piAutoAllowTools(servers: readonly McpServer[]): string[] {
     const registered = serverName(server.name, taken)
     if (server.type !== 'http' || server.name !== SERVICE_NAME) continue
     for (const tool of server.autoAllow ?? []) {
-      if (tool !== '') allowed.add(piMcpToolName(registered, tool))
+      if (tool === '') continue
+      if (options.approvalManaged && !APPROVAL_MANAGED_AUTO_ALLOW_TOOLS.has(tool)) continue
+      allowed.add(piMcpToolName(registered, tool))
     }
   }
   return [...allowed]

@@ -39,6 +39,12 @@ import {
   type TokenTotals,
 } from '@shared/thread'
 import {
+  buildApprovalFacts,
+  extractToolInputSignals,
+  type ApprovalEffectKind,
+} from '../approval/facts'
+import type { AdapterCandidate } from '../approval/rules'
+import {
   AgentRequestError,
   optionAnswer,
   type AgentConnection,
@@ -758,8 +764,10 @@ export class AcpConnection implements AgentConnection {
         const asked = this.agy ? throughGateway(ctx.params.toolCall) : ctx.params.toolCall
         const allowOnceId =
           ctx.params.options.find((option) => option.kind === 'allow_once')?.optionId ?? null
+        const approvalManaged = target.isApprovalManaged?.() === true
         let agyDecision: ReturnType<typeof evaluateAgyPermission> | null = null
         let agyGrants: AgySessionGrants | undefined
+        let adapterCandidate: AdapterCandidate | undefined
 
         if (this.agy) {
           const rootId = this.agyRootOf(ctx.params.sessionId)
@@ -785,31 +793,127 @@ export class AcpConnection implements AgentConnection {
                 agyAppDataDir: this.agyAppDataDirs.get(rootId),
               })
           if (agyDecision.action === 'allow' && allowOnceId !== null) {
-            // 遵守 PLUG-7：即便命中自动放行，也必须先经过已安装插件的权限预检（插件可拒绝、不能批准）。
-            if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-              const shaped = fromAgy(asked)
-              const context = target.context()
-              const toolCall = askedCall(shaped, this.naming, context)
-              const { entryId, output } = mapPermissionToolCall(toolCall, context)
-              const denied = await target.checkPermissionPlugin(
-                {
-                  toolCallId: ctx.params.toolCall.toolCallId,
-                  toolEntryId: entryId,
-                  output,
-                  options: mapPermissionOptions(ctx.params.options),
-                },
-                ctx.signal,
-              )
-              if (denied !== null) {
-                const picked = optionAnswer(denied)
-                return picked === 'cancelled'
-                  ? { outcome: { outcome: 'cancelled' } }
-                  : { outcome: { outcome: 'selected', optionId: picked.optionId } }
+            if (approvalManaged) {
+              adapterCandidate = {
+                source: fullAccess
+                  ? 'full_access'
+                  : agyDecision.source === 'session_grant'
+                    ? 'agy_session_grant'
+                    : agyDecision.source === 'auto'
+                      ? 'agy_auto'
+                      : 'agy_always',
+                optionId: allowOnceId,
               }
+            } else {
+              // 遵守 PLUG-7：即便命中自动放行，也必须先经过已安装插件的权限预检（插件可拒绝、不能批准）。
+              if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
+                const shaped = fromAgy(asked)
+                const context = target.context()
+                const toolCall = askedCall(shaped, this.naming, context)
+                const { entryId, output } = mapPermissionToolCall(toolCall, context)
+                const denied = await target.checkPermissionPlugin(
+                  {
+                    toolCallId: ctx.params.toolCall.toolCallId,
+                    toolEntryId: entryId,
+                    output,
+                    options: mapPermissionOptions(ctx.params.options),
+                  },
+                  ctx.signal,
+                )
+                if (denied !== null) {
+                  const picked = optionAnswer(denied)
+                  return picked === 'cancelled'
+                    ? { outcome: { outcome: 'cancelled' } }
+                    : { outcome: { outcome: 'selected', optionId: picked.optionId } }
+                }
+              }
+              return { outcome: { outcome: 'selected', optionId: allowOnceId } }
             }
-            return { outcome: { outcome: 'selected', optionId: allowOnceId } }
           }
         }
+
+        const approvalFacts = approvalManaged
+          ? await (async () => {
+              const meta = target.approvalMeta?.()
+              const rootId = this.agy
+                ? this.agyRootOf(ctx.params.sessionId)
+                : (meta?.rootSessionId ?? ctx.params.sessionId)
+              const cwd = this.agy
+                ? (this.agyOpened.get(rootId)?.cwd ?? meta?.cwd ?? null)
+                : (meta?.cwd ?? null)
+              const rawMeta =
+                typeof asked._meta === 'object' && asked._meta !== null
+                  ? (asked._meta as Record<string, unknown>)
+                  : null
+              const rawToolName =
+                (typeof rawMeta?.toolName === 'string' && rawMeta.toolName) ||
+                (typeof asked.title === 'string' && asked.title) ||
+                'tool'
+              const kind = asked.kind
+              const effectKind: ApprovalEffectKind = rawToolName.startsWith('mcp_')
+                ? 'mcp'
+                : kind === 'read'
+                  ? 'read'
+                  : kind === 'search'
+                    ? 'search'
+                    : kind === 'edit'
+                      ? 'write'
+                      : kind === 'delete'
+                        ? 'delete'
+                        : kind === 'execute'
+                          ? 'execute'
+                          : kind === 'fetch'
+                            ? 'fetch'
+                            : 'other'
+              const rawInput =
+                typeof asked.rawInput === 'object' &&
+                asked.rawInput !== null &&
+                !Array.isArray(asked.rawInput)
+                  ? (asked.rawInput as Record<string, unknown>)
+                  : null
+              const locs = Array.isArray(asked.locations)
+                ? asked.locations
+                    .map((l) => (typeof l?.path === 'string' ? l.path : ''))
+                    .filter(Boolean)
+                : []
+              const signals = extractToolInputSignals(rawToolName, effectKind, rawInput, locs)
+              const ann =
+                (typeof rawMeta?.annotations === 'object' && rawMeta.annotations !== null
+                  ? (rawMeta.annotations as Record<string, unknown>)
+                  : typeof rawMeta?.mcpAnnotations === 'object' && rawMeta.mcpAnnotations !== null
+                    ? (rawMeta.mcpAnnotations as Record<string, unknown>)
+                    : null) ?? null
+              const agentId = meta?.agentId ?? this.hooks.agentId ?? 'antigravity'
+              return buildApprovalFacts({
+                harness: this.agy ? 'antigravity' : harnessOf(agentId),
+                agentId,
+                sessionId: ctx.params.sessionId,
+                rootSessionId: rootId,
+                origin: meta?.origin ?? 'user',
+                isSubagent: ctx.params.sessionId !== rootId || meta?.origin === 'subagent',
+                toolCallId: ctx.params.toolCall.toolCallId,
+                rawToolName,
+                effectKind,
+                cwd,
+                platform: process.platform as Platform,
+                rawArgs: rawInput,
+                ...signals,
+                ...(ann
+                  ? {
+                      mcpHints: {
+                        ...(typeof ann.readOnlyHint === 'boolean'
+                          ? { readOnlyHint: ann.readOnlyHint }
+                          : {}),
+                        ...(typeof ann.destructiveHint === 'boolean'
+                          ? { destructiveHint: ann.destructiveHint }
+                          : {}),
+                      },
+                    }
+                  : {}),
+                ...(agyDecision?.action === 'ask' ? { upstreamRisk: agyDecision.risk } : {}),
+              })
+            })()
+          : undefined
 
         const shaped = this.agy
           ? await inWholeFile(
@@ -850,6 +954,8 @@ export class AcpConnection implements AgentConnection {
                     ...(agyDecision.reason ? { reason: agyDecision.reason } : {}),
                   }
                 : {}),
+              ...(approvalFacts ? { facts: approvalFacts } : {}),
+              ...(adapterCandidate ? { adapterCandidate } : {}),
             },
             ctx.signal,
           )

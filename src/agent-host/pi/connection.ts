@@ -63,7 +63,12 @@ import {
   SCOPE_VARIABLE,
   SERVERS_VARIABLE,
 } from './extension'
-import { buildPiPermission, parsePermissionGatePayload, PI_PERMISSION_ALLOW } from './permissions'
+import {
+  buildPiApprovalFacts,
+  buildPiPermission,
+  parsePermissionGatePayload,
+  PI_PERMISSION_ALLOW,
+} from './permissions'
 import {
   activeBranch,
   blockText,
@@ -1076,6 +1081,15 @@ export class PiConnection implements AgentConnection {
       session.permissionNonce = null
       if (this.extension && session.options.hidden !== 'side') {
         args.push('-e', this.extension)
+        if (session.options.approvalManaged && !session.hidden && this.since(EXTENSION_SINCE)) {
+          const nonce = randomBytes(32).toString('hex')
+          session.permissionNonce = nonce
+          extra[PERMISSION_GATE_VARIABLE] = '1'
+          extra[PERMISSION_NONCE_VARIABLE] = nonce
+          extra[PERMISSION_AUTO_ALLOW_VARIABLE] = JSON.stringify(
+            piAutoAllowTools(session.options.mcpServers ?? [], { approvalManaged: true }),
+          )
+        }
         extra[SCOPE_VARIABLE] = '1'
         extra[NAVIGATE_VARIABLE] = '1'
         const servers = piServers(session.options.mcpServers ?? [])
@@ -1875,7 +1889,7 @@ export class PiConnection implements AgentConnection {
     const payload = parsePermissionGatePayload(request.message)
     const target = this.targets.get(session.id)
     if (
-      !session.options.enforcePermissions ||
+      (!session.options.enforcePermissions && !session.options.approvalManaged) ||
       session.permissionNonce === null ||
       session.hidden ||
       session.collected !== null ||
@@ -1953,6 +1967,23 @@ export class PiConnection implements AgentConnection {
                 ],
                 effects: [],
               }
+        const meta = target.approvalMeta?.()
+        const knownMcpServers = (session.options.mcpServers ?? []).map((s) => s.name)
+        const facts = await buildPiApprovalFacts({
+          payload,
+          cwd: session.cwd,
+          sessionId: session.id,
+          rootSessionId: meta?.rootSessionId ?? session.id,
+          agentId: meta?.agentId ?? 'pi',
+          origin: meta?.origin ?? 'user',
+          platform: this.platform,
+          homeDir: this.homeDir(),
+          knownMcpServers,
+        })
+        const adapterCandidate =
+          !session.options.enforcePermissions && session.options.approvalManaged
+            ? { source: 'pi_ordinary' as const, optionId: PI_PERMISSION_ALLOW }
+            : undefined
         answer = await target.requestPermission(
           {
             toolCallId,
@@ -1960,6 +1991,8 @@ export class PiConnection implements AgentConnection {
             output,
             options: permission.options,
             ...(permission.shell ? { shell: permission.shell } : {}),
+            facts,
+            ...(adapterCandidate ? { adapterCandidate } : {}),
           },
           abort.signal,
         )
