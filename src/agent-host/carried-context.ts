@@ -253,6 +253,71 @@ export function latestTurnReply(entries: readonly ThreadEntry[]): string | null 
   return parts.length > 0 ? parts.join('\n\n') : null
 }
 
+const WRAP_UP_REPLY_CHARS = 80
+
+/**
+ * Extracts the deliverable reply of a single-task Bot work session (`bot_work`):
+ * - Within a turn, if the agent wrote a substantial report, called wrap-up tools (e.g. memory or
+ *   status updates), and ended with a short closing line, preserves the full turn's substance.
+ * - If the trailing turn produced no non-blank agent text after a system or inter-session user
+ *   entry (`kettu` or `from`, such as Antigravity `waitingBackground` report delivery or
+ *   `showBotReport`), walks back across that injected boundary to the previous turn's reply.
+ */
+export function latestWorkSessionReply(entries: readonly ThreadEntry[]): string | null {
+  let end = entries.length
+  while (end > 0) {
+    let boundaryIndex = -1
+    for (let i = end - 1; i >= 0; i--) {
+      const entry = entries[i]
+      if (entry?.kind === 'user' && !entry.steered) {
+        boundaryIndex = i
+        break
+      }
+    }
+    const start = boundaryIndex + 1
+    const segments: string[] = []
+    let current: string[] = []
+    const flush = () => {
+      if (current.length > 0) {
+        segments.push(current.join('\n\n'))
+        current = []
+      }
+    }
+    for (let i = start; i < end; i++) {
+      const entry = entries[i]
+      if (!entry) continue
+      if (entry.kind === 'agent') {
+        if (entry.markdown.trim() !== '') current.push(entry.markdown)
+        continue
+      }
+      if (entry.kind === 'thought') continue
+      flush()
+    }
+    flush()
+
+    if (segments.length > 0) {
+      const last = segments[segments.length - 1]!
+      if (
+        segments.length > 1 &&
+        last.trim().length < WRAP_UP_REPLY_CHARS &&
+        segments.slice(0, -1).some((seg) => seg.trim().length > last.trim().length)
+      ) {
+        return segments.join('\n\n')
+      }
+      return last
+    }
+
+    if (boundaryIndex < 0) return null
+    const boundary = entries[boundaryIndex]
+    if (boundary?.kind === 'user' && (boundary.kettu === true || boundary.from !== undefined)) {
+      end = boundaryIndex
+      continue
+    }
+    return null
+  }
+  return null
+}
+
 function contentText(content: readonly UserContent[]): string {
   return content
     .map((item) => {
