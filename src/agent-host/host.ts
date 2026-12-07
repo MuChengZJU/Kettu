@@ -3016,6 +3016,7 @@ export class AgentHost {
         addBotEvent: (sessionId, event) => this.sessions.addBotEvent(sessionId, event),
         refreshRelease: (sessionId) => this.sessions.refreshSessionRelease(sessionId),
         readLatestReply: (sessionId) => this.sessions.lastReply(sessionId),
+        readWorkSessionReply: (sessionId) => this.sessions.workReply(sessionId),
         chatTurn: (sessionId) => this.sessions.chatTurn(sessionId),
         addChannelReplyEntry: (sessionId, draft) =>
           this.sessions.addBotChannelReplyEntry(sessionId, draft),
@@ -3080,6 +3081,7 @@ export class AgentHost {
           )
         },
         isSessionRunning: (sessionId) => this.sessions.isSessionWorking(sessionId),
+        isSessionActivelyRunning: (sessionId) => this.sessions.isSessionActivelyRunning(sessionId),
         isSessionWaiting: (sessionId) => this.sessions.isSessionWaiting(sessionId),
         workState: (sessionId) => {
           if (!this.sessions.has(sessionId)) return null

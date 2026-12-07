@@ -399,6 +399,8 @@ export interface BotSessionBridge {
   ): Promise<void>
   /** Reads the latest assistant reply text from a local session. */
   readLatestReply(sessionId: string): Promise<string | null>
+  /** Optional work-session-aware reply reader that tolerates trailing system/tool turns. */
+  readWorkSessionReply?(sessionId: string): Promise<string | null>
   /** What started a chat session's latest turn and its reply, read before the next turn starts. */
   chatTurn?(sessionId: string): { origin: ChatTurnOrigin; reply: string | null } | null
   /** Adds a channel chat's reply line or waiting card to its thread. */
@@ -519,6 +521,8 @@ export interface BotSessionBridge {
   hasActiveMainSession?(sessionId: string, botId: string): boolean
   /** Returns whether a local session currently has an active turn. */
   isSessionRunning(sessionId: string): boolean
+  /** Optional check that returns false when a session is only idle-waiting on background work. */
+  isSessionActivelyRunning?(sessionId: string): boolean
   /** A local work session's state as the Bot sees it; null when it is gone. */
   workState?(sessionId: string): BotWorkSessionState | null
   /** Returns whether a local session is currently awaiting user approval on a card. */
@@ -1210,6 +1214,13 @@ export class BotManager {
   private readonly activeStops = new Map<string, { keys: string[]; requestIds: string[] }>()
   /** Request IDs currently awaiting `readWorkReply` inside `applySessionState`. */
   private readonly readingWorkReply = new Set<string>()
+  /** Monotonic execution round counter per request so slow readWorkReply never settles a newer round. */
+  private readonly requestEpochs = new Map<string, number>()
+  /** Latest session state update received while `readingWorkReply` held the request, tagged by round epoch. */
+  private readonly deferredSessionStates = new Map<
+    string,
+    { epoch: number; update: Parameters<BotManager['applySessionState']>[1] }
+  >()
   /** Request IDs whose in-flight delivery was interrupted by `beginSessionStop`. */
   private readonly suppressedDeliveries = new Set<string>()
   private remoteEventsNeeded = false
@@ -1628,6 +1639,8 @@ export class BotManager {
     this.stoppingSessions.clear()
     this.activeStops.clear()
     this.readingWorkReply.clear()
+    this.requestEpochs.clear()
+    this.deferredSessionStates.clear()
     this.suppressedDeliveries.clear()
     await Promise.all([this.drainWrites(), this.channels.dispose()])
   }
@@ -7881,6 +7894,7 @@ export class BotManager {
     const beforeReconnectedAt = request.reconnectedAt
     const hadFolderReported = this.folderReported.delete(request.id)
     // Re-arm before sending so fast session updates during dispatch are not ignored as terminal.
+    this.bumpRequestEpoch(request.id)
     request.status = 'running'
     request.endedAt = null
     request.error = null
@@ -10530,6 +10544,16 @@ export class BotManager {
     }
   }
 
+  private requestEpoch(requestId: string): number {
+    return this.requestEpochs.get(requestId) ?? 0
+  }
+
+  private bumpRequestEpoch(requestId: string): number {
+    const next = this.requestEpoch(requestId) + 1
+    this.requestEpochs.set(requestId, next)
+    return next
+  }
+
   private async applySessionState(
     request: BotRequest,
     update: {
@@ -10547,6 +10571,13 @@ export class BotManager {
     const bot = this.bots.get(request.botId)
     if (!bot) return
     if (request.sessionId && this.isStoppingSession(request.targetHostId, request.sessionId)) {
+      return
+    }
+    if (this.readingWorkReply.has(request.id)) {
+      this.deferredSessionStates.set(request.id, {
+        epoch: this.requestEpoch(request.id),
+        update,
+      })
       return
     }
     const cutBefore = request.cutAt
@@ -10688,9 +10719,7 @@ export class BotManager {
             request.summary = null
             request.endedAt = this.now()
           } else {
-            request.status = 'delivered'
-            request.error = null
-            request.endedAt = this.now()
+            const epoch = this.requestEpoch(request.id)
             this.readingWorkReply.add(request.id)
             let summary: string | null
             try {
@@ -10698,6 +10727,16 @@ export class BotManager {
             } finally {
               this.readingWorkReply.delete(request.id)
             }
+            const currentEpoch = this.requestEpoch(request.id)
+            if (currentEpoch !== epoch) {
+              const deferred = this.deferredSessionStates.get(request.id)
+              this.deferredSessionStates.delete(request.id)
+              if (deferred && deferred.epoch === currentEpoch && !this.disposed) {
+                await this.applySessionState(request, deferred.update)
+              }
+              return
+            }
+            this.deferredSessionStates.delete(request.id)
             if (
               request.sessionId !== null &&
               this.isStoppingSession(request.targetHostId, request.sessionId)
@@ -10705,8 +10744,11 @@ export class BotManager {
               this.suppressedDeliveries.add(request.id)
               return
             }
-            if (this.disposed || request.status !== 'delivered') return
+            if (this.disposed || BOT_TERMINAL_STATUSES.has(request.status)) return
             request.summary = summary
+            request.status = 'delivered'
+            request.error = null
+            request.endedAt = this.now()
             await this.markDeliveryStopped(bot, request)
           }
         }
@@ -10785,22 +10827,44 @@ export class BotManager {
     }
   }
 
+  private resolveRequestSummary(request: BotRequest, rawReply: string | null): string | null {
+    const direct = cleanText(rawReply)
+    if (direct) return direct
+    const deliverySummary = cleanText(request.delivery?.summary)
+    if (deliverySummary) return deliverySummary
+    const childSummaries: Array<{ title: string; text: string }> = []
+    for (const child of this.requests.values()) {
+      if (child.parentRequestId !== request.id || child.supersededBy) continue
+      const text = cleanText(child.summary) ?? cleanText(child.delivery?.summary)
+      if (!text) continue
+      childSummaries.push({ title: child.title, text })
+    }
+    if (childSummaries.length === 1) return childSummaries[0]!.text
+    if (childSummaries.length > 1) {
+      return childSummaries.map((c) => `- ${c.title}: ${c.text}`).join('\n')
+    }
+    return cleanText(request.summary)
+  }
+
   private async readWorkReply(request: BotRequest): Promise<string | null> {
-    if (!request.sessionId) return null
+    if (!request.sessionId) return this.resolveRequestSummary(request, null)
     try {
       if (request.targetHostId === null) {
-        return await this.deps.sessions.readLatestReply(request.sessionId)
+        const reader = this.deps.sessions.readWorkSessionReply ?? this.deps.sessions.readLatestReply
+        const raw = await reader(request.sessionId)
+        return this.resolveRequestSummary(request, raw)
       }
       const res = await this.callRemote({
         kind: 'read_session_reply',
         hostId: request.targetHostId,
         sessionId: request.sessionId,
       })
-      if (res.ok && typeof res.data === 'string') return res.data
+      const raw = res.ok && typeof res.data === 'string' ? res.data : null
+      return this.resolveRequestSummary(request, raw)
     } catch {
-      // Ignore read failures and keep summary empty.
+      // Ignore read failures and fall back to delivery / child / previous summary.
+      return this.resolveRequestSummary(request, null)
     }
-    return null
   }
 
   /**
@@ -11556,7 +11620,10 @@ export class BotManager {
 
   private enqueueMainTurn(botId: string, mainSessionId: string | null, slot: MainTurnSlot): void {
     const queue = this.mainTurnQueues.get(botId) ?? []
-    const mainRunning = mainSessionId !== null && this.deps.sessions.isSessionRunning(mainSessionId)
+    const mainRunning =
+      mainSessionId !== null &&
+      (this.deps.sessions.isSessionActivelyRunning?.(mainSessionId) ??
+        this.deps.sessions.isSessionRunning(mainSessionId))
     if (slot.kind === 'other') {
       if (queue.length > 0 || mainRunning) {
         queue.push(slot)
@@ -11618,6 +11685,7 @@ export class BotManager {
 
   private hasActiveHandoffRequests(handoff: BotHandoffRecord): boolean {
     for (const id of handoff.requestIds) {
+      if (this.readingWorkReply.has(id)) return true
       const req = this.requests.get(id)
       if (req && !BOT_TERMINAL_STATUSES.has(req.status)) return true
     }
@@ -11660,10 +11728,11 @@ export class BotManager {
 
     if (linked.length === 1) {
       const req = linked[0]!
+      const resolvedSummary = this.resolveRequestSummary(req, req.summary)
       if (req.status === 'delivered') {
         return {
           status,
-          summary: cleanText(req.summary) ?? `Completed "${req.title}".`,
+          summary: resolvedSummary ?? `Completed "${req.title}".`,
         }
       }
       if (req.status === 'cancelled') {
@@ -11674,13 +11743,13 @@ export class BotManager {
       }
       return {
         status,
-        summary: cleanText(req.error) ?? cleanText(req.summary) ?? `Task "${req.title}" failed.`,
+        summary: cleanText(req.error) ?? resolvedSummary ?? `Task "${req.title}" failed.`,
       }
     }
 
     const lines = linked.map((req) => {
       if (req.status === 'delivered') {
-        return `- ${req.title}: ${cleanText(req.summary) ?? 'Completed.'}`
+        return `- ${req.title}: ${this.resolveRequestSummary(req, req.summary) ?? 'Completed.'}`
       }
       if (req.status === 'cancelled') {
         return `- ${req.title} (cancelled)`
@@ -11892,12 +11961,30 @@ export class BotManager {
       this.drainAfter(parent)
       return
     } else {
+      if (this.readingWorkReply.has(parent.id)) return
+      const epoch = this.requestEpoch(parent.id)
+      this.readingWorkReply.add(parent.id)
+      let summary: string | null
+      try {
+        summary = await this.readWorkReply(parent)
+      } finally {
+        this.readingWorkReply.delete(parent.id)
+      }
+      const currentEpoch = this.requestEpoch(parent.id)
+      if (currentEpoch !== epoch) {
+        const deferred = this.deferredSessionStates.get(parent.id)
+        this.deferredSessionStates.delete(parent.id)
+        if (deferred && deferred.epoch === currentEpoch && !this.disposed) {
+          await this.applySessionState(parent, deferred.update)
+        }
+        return
+      }
+      this.deferredSessionStates.delete(parent.id)
+      if (this.disposed || BOT_TERMINAL_STATUSES.has(parent.status)) return
+      parent.summary = summary
       parent.status = 'delivered'
       parent.error = null
-      parent.endedAt = now
-      const summary = await this.readWorkReply(parent)
-      if (this.disposed || parent.status !== 'delivered') return
-      parent.summary = summary
+      parent.endedAt = this.now()
     }
     parent.updatedAt = this.now()
     await this.finishRequest(bot, parent, prevStatus)
