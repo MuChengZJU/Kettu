@@ -1,6 +1,14 @@
 // Regression test suite for PR #2 independent security review (6 P0 + 4 P1 + P2 e2e consistency).
 
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath as readRealPath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type * as acp from '@agentclientprotocol/sdk/unstable'
@@ -34,7 +42,7 @@ import { SessionManager, type SessionEvents, type SessionManagerDeps } from '../
 import { returnedFile, sessionsFile } from '../storage'
 import { ApprovalAuditLog, redactSecrets, type AuditWriter } from './audit'
 import { ApprovalEngine } from './engine'
-import { buildApprovalFacts } from './facts'
+import { buildApprovalFacts, buildCanonicalPathFact } from './facts'
 import { evaluateRedlines, resolveSafeTempRoots } from './redlines'
 import { RuleEngine } from './rules'
 
@@ -397,16 +405,18 @@ describe('P0-1 & P1-1: Escalated card actor passthrough & queued resume preserva
       ),
     ).rejects.toThrow()
 
-    // Real user actor while bot is paused queues into heldAnswers preserving actor='user'
-    await mgr.answerEscalatedWorkRequest(
+    // Real user actor while bot is paused queues into heldAnswers preserving actor='user',
+    // and does NOT mark the secondary main-chat card settled until work-side confirmation.
+    const queuedResult = await mgr.answerEscalatedWorkRequest(
       'main-1',
       'perm-held-1',
       { optionId: 'allow-once' },
       { id: 'dev-1', name: 'MacBook' },
       'user',
     )
+    expect(queuedResult).toBeNull()
     expect(internal.heldAnswers.get('breq-1')?.actor).toBe('user')
-    expect(settled).toContain('perm-held-1')
+    expect(settled).toHaveLength(0)
 
     // Resume queued work when slot frees up: must forward actor='user' (NOT default 'bot')
     bot.paused = false
@@ -1078,5 +1088,397 @@ describe('P2: End-to-end consistency fixture across protocol -> adapter -> pendi
     expect(settledEv!.redlineCode).toBe('UPSTREAM_DESTRUCTIVE')
     expect(settledEv!.actor).toBe('user')
     expect(settledEv!.manualOnce).toBe(true)
+  })
+})
+
+describe('R2 hardening: 4 final security boundary closures', () => {
+  it('1) allows only explicit read-only git branch/tag queries and blocks creation/mutation forms', async () => {
+    const engine = new RuleEngine()
+    const evalGit = async (cmd: string) => {
+      const facts = await buildApprovalFacts({
+        harness: 'pi',
+        agentId: 'pi',
+        sessionId: 's-git',
+        origin: 'user',
+        toolCallId: `tc-${cmd}`,
+        rawToolName: 'bash',
+        effectKind: 'execute',
+        cwd: '/repo',
+        commands: [cmd],
+      })
+      return engine.evaluate(facts, {
+        ceiling: { mode: 'auto', scopeActive: false, withinScope: true },
+        safeTemp: { cwd: '/repo', platform: 'linux' },
+      })
+    }
+
+    // Pure read-only list/query forms
+    for (const ro of [
+      'git branch',
+      'git branch -a',
+      'git branch --remotes',
+      'git branch --show-current',
+      'git branch -vv',
+      'git branch --list',
+      'git tag',
+      'git tag -l',
+      'git tag --list',
+    ]) {
+      expect((await evalGit(ro)).kind, ro).toBe('l1_allow')
+    }
+
+    // Creation and mutation forms MUST NOT be auto-allowed as read-only
+    for (const mut of [
+      'git branch new-feature',
+      'git branch -f main HEAD~1',
+      'git branch -c main copy-main',
+      'git branch -d old-branch',
+      'git branch -D old-branch',
+      'git branch -m old new',
+      'git branch --set-upstream-to=origin/main',
+      'git tag v1.0.0',
+      'git tag -a v1.0.0 -m release',
+      'git tag -d v1.0.0',
+      'git tag -f v1.0.0',
+    ]) {
+      expect((await evalGit(mut)).kind, mut).toBe('no_match')
+    }
+  })
+
+  it('2) rejects symlinked project tmp/scratch roots (even pointing inside project) and resolves .. after symlinks', async () => {
+    const base = await makeTempDir('kettu-r2-sym-')
+    const projDir = path.join(base, 'project')
+    const outsideDir = path.join(base, 'outside')
+    const outsideSub = path.join(outsideDir, 'sub')
+    const srcDir = path.join(projDir, 'src')
+    const realScratch = path.join(projDir, 'scratch')
+    await mkdir(srcDir, { recursive: true })
+    await mkdir(realScratch, { recursive: true })
+    await mkdir(outsideSub, { recursive: true })
+
+    // Project `tmp` is a symlink pointing to `<project>/src` (inside the project!)
+    await symlink(srcDir, path.join(projDir, 'tmp'))
+    const roots = await resolveSafeTempRoots({ cwd: projDir, platform: 'linux' })
+    expect(roots.some((r) => r.endsWith('/src'))).toBe(false)
+    expect(roots.some((r) => r.endsWith('/project/tmp'))).toBe(false)
+    expect(roots.some((r) => r.endsWith('/project/scratch'))).toBe(true)
+
+    // `scratch/escape_link` points to `<outside>/sub`, so `scratch/escape_link/../secret.txt`
+    // MUST resolve to `<outside>/secret.txt`, NOT lexically fold to `<project>/scratch/secret.txt`.
+    await symlink(outsideSub, path.join(realScratch, 'escape_link'))
+    const pathFact = await buildCanonicalPathFact(
+      'scratch/escape_link/../secret.txt',
+      projDir,
+      'linux',
+    )
+    expect(pathFact.canonical).toBe(path.join(await readRealPath(outsideDir), 'secret.txt'))
+  })
+
+  it('3) locks pending card immediately when pending_approval audit fails and blocks batch auto-resolve when audit is unhealthy', async () => {
+    let shouldFail = true
+    const harness = await makeHarness({
+      auditOverrides: {
+        async appendLine() {
+          if (shouldFail) throw new Error('disk full')
+        },
+      },
+    })
+
+    // Pending audit write fails -> card must be immediately locked to manual user-only
+    const facts1 = await buildApprovalFacts({
+      harness: 'pi',
+      agentId: 'pi',
+      sessionId: harness.sessionId,
+      origin: 'user',
+      toolCallId: 'tc-audit-fail-1',
+      rawToolName: 'write',
+      effectKind: 'write',
+      cwd: harness.projDir,
+      writePaths: [path.join(harness.projDir, 'a.ts')],
+    })
+    const req1 = harness.target().requestPermission(
+      {
+        toolCallId: 'tc-audit-fail-1',
+        toolEntryId: 't:tc-audit-fail-1',
+        output: { patches: [], effects: [] },
+        options: [
+          { id: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { id: 'allow-always', name: 'Allow always', kind: 'allow_always' },
+          { id: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+        facts: facts1,
+      },
+      new AbortController().signal,
+    )
+    await new Promise((r) => setTimeout(r, 20))
+
+    const liveMap = (
+      harness.manager as unknown as {
+        live: Map<
+          string,
+          {
+            permissions: Map<
+              string,
+              {
+                allowBatchAutoResolve: boolean
+                allowedActors: readonly ApprovalAnswerActor[]
+                options: { id: string }[]
+              }
+            >
+          }
+        >
+      }
+    ).live
+    const live = liveMap.get(harness.sessionId)!
+    const reqId1 = [...live.permissions.keys()][0]!
+    const pending1 = live.permissions.get(reqId1)!
+
+    expect(pending1.allowBatchAutoResolve).toBe(false)
+    expect(pending1.allowedActors).toEqual(['user'])
+    expect(pending1.options.some((o) => o.id === 'allow-always')).toBe(false)
+
+    // Batch loops cannot resolve it while audit is unhealthy
+    ;(
+      harness.manager as unknown as { allowPendingForFullAccess(l: unknown): void }
+    ).allowPendingForFullAccess(live)
+    ;(
+      harness.manager as unknown as { allowPendingForSessionGate(l: unknown): void }
+    ).allowPendingForSessionGate(live)
+    expect(live.permissions.has(reqId1)).toBe(true)
+
+    // Relay is rejected; user settles it
+    expect(() =>
+      harness.manager.relayPermission(harness.sessionId, reqId1, 'allow-once', {
+        pluginId: 'tg',
+        plugin: 'Telegram',
+        from: 'chat',
+      }),
+    ).toThrow()
+    harness.manager.respond(
+      harness.sessionId,
+      reqId1,
+      { optionId: 'allow-once' },
+      undefined,
+      undefined,
+      'user',
+    )
+    expect(await req1).toEqual({ optionId: 'allow-once' })
+
+    // Now test a normally-created batch-eligible card whose audit becomes unhealthy BEFORE batch loop runs
+    shouldFail = false
+    const harness2 = await makeHarness({
+      auditOverrides: {
+        async appendLine() {
+          if (shouldFail) throw new Error('disk full')
+        },
+      },
+    })
+    const audit2 = harness2.audit
+    const facts2 = await buildApprovalFacts({
+      harness: 'pi',
+      agentId: 'pi',
+      sessionId: harness2.sessionId,
+      origin: 'user',
+      toolCallId: 'tc-audit-later-fail',
+      rawToolName: 'bash',
+      effectKind: 'execute',
+      cwd: harness2.projDir,
+      commands: ['npm run build'],
+    })
+    const req2 = harness2.target().requestPermission(
+      {
+        toolCallId: 'tc-audit-later-fail',
+        toolEntryId: 't:tc-audit-later-fail',
+        output: { patches: [], effects: [] },
+        options: [
+          { id: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { id: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+        facts: facts2,
+      },
+      new AbortController().signal,
+    )
+    await new Promise((r) => setTimeout(r, 20))
+    const live2 = (
+      harness2.manager as unknown as {
+        live: Map<string, { permissions: Map<string, { allowBatchAutoResolve: boolean }> }>
+      }
+    ).live.get(harness2.sessionId)!
+    const reqId2 = [...live2.permissions.keys()][0]!
+    expect(live2.permissions.get(reqId2)!.allowBatchAutoResolve).toBe(true)
+
+    // Trip audit health after pending was created
+    shouldFail = true
+    await audit2.record({
+      requestId: 'r-trip',
+      stage: 'auto_approved',
+      policyVersion: 1,
+      hostId: 'local',
+      sessionId: harness2.sessionId,
+      rootSessionId: harness2.sessionId,
+      origin: 'user',
+      harness: 'pi',
+      agentId: 'pi',
+      mode: 'auto',
+      toolName: 'bash',
+      effectKind: 'execute',
+      mcpServer: null,
+      mcpTool: null,
+      redactedTarget: 'git status (0 args)',
+      decisionSource: 'l1:safe_command',
+      ruleId: 'l1:safe_command',
+      redlineCode: null,
+      manualOnce: false,
+      actor: 'engine',
+      deviceId: null,
+      explanation: null,
+    })
+    expect(audit2.isHealthy()).toBe(false)
+
+    // Both batch auto-resolve loops MUST now refuse to auto-settle reqId2
+    ;(
+      harness2.manager as unknown as { allowPendingForFullAccess(l: unknown): void }
+    ).allowPendingForFullAccess(live2)
+    ;(
+      harness2.manager as unknown as { allowPendingForSessionGate(l: unknown): void }
+    ).allowPendingForSessionGate(live2)
+    expect(live2.permissions.has(reqId2)).toBe(true)
+
+    harness2.manager.respond(
+      harness2.sessionId,
+      reqId2,
+      { optionId: 'allow-once' },
+      undefined,
+      undefined,
+      'user',
+    )
+    expect(await req2).toEqual({ optionId: 'allow-once' })
+  })
+
+  it('4) propagates allowedActors on escalated Bot cards and waits for work-side confirmation before settling secondary card', async () => {
+    const { BotManager } = await import('../bots/manager')
+    const dir = await makeTempDir('kettu-r2-bot-')
+    const settled: string[] = []
+    const mgr = new BotManager({
+      userDataPath: dir,
+      platform: 'linux',
+      hostName: () => 'Local',
+      settings: () => ({}) as never,
+      projects: () => [],
+      agents: () => [],
+      emit: () => {},
+      log: () => {},
+      sessions: {
+        createBotMainSession: async () => 'main-1',
+        createBotWorkSession: async () => 'work-1',
+        sendMessage: async () => {},
+        stopSession: async () => {},
+        deleteSession: async () => {},
+        botChatTurns: () => 0,
+        countBotWorkSessions: () => 0,
+        settleBotWorkRequestEntry: (_m: string, reqId: string) => {
+          settled.push(reqId)
+          return true
+        },
+        respondWorkPermission: async () => ({ optionId: 'allow-once', kind: 'allow_once' }),
+      } as never,
+    })
+
+    const internal = mgr as unknown as {
+      loaded: boolean
+      bots: Map<string, Record<string, unknown>>
+      requests: Map<string, Record<string, unknown>>
+      workPermissions: Map<string, Record<string, unknown>>
+      escalatedByRequestId: Map<string, Record<string, unknown>>
+      heldAnswers: Map<string, { requestId: string; actor: string }>
+      persistRequests: () => Promise<void>
+      syncMainDispatchCard: () => void
+      emitRequest: () => void
+      emitBotChanged: () => Promise<void>
+      queueAgain: () => Promise<void>
+      resumeReleased: (
+        bot: Record<string, unknown>,
+        request: Record<string, unknown>,
+      ) => Promise<void>
+    }
+    internal.loaded = true
+    internal.persistRequests = async () => {}
+    internal.syncMainDispatchCard = () => {}
+    internal.emitRequest = () => {}
+    internal.emitBotChanged = async () => {}
+    internal.queueAgain = async () => {}
+
+    const bot = { id: 'bot-r2', paused: true, maxConcurrent: 1, name: 'R2Bot' }
+    const req = {
+      id: 'breq-r2',
+      botId: 'bot-r2',
+      sessionId: 'work-r2',
+      targetHostId: null,
+      status: 'approval_timeout',
+      releasedAt: Date.now() - 1000,
+      updatedAt: Date.now() - 1000,
+    }
+    // Non-manualOnce card restricted by allowedActors=['user'] (e.g. ceiling/force-manual/audit-unhealthy)
+    const tracked = {
+      botId: 'bot-r2',
+      botRequestId: 'breq-r2',
+      workSessionId: 'work-r2',
+      targetHostId: null,
+      state: 'escalated',
+      escalatedSessionId: 'main-r2',
+      escalatedEntryId: 'e-r2',
+      snapshot: {
+        requestId: 'perm-r2-1',
+        permission: {
+          requestId: 'perm-r2-1',
+          allowedActors: ['user'] as const,
+          options: [
+            { id: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { id: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+        },
+      },
+    }
+    internal.bots.set('bot-r2', bot)
+    internal.requests.set('breq-r2', req)
+    internal.workPermissions.set('work-r2:perm-r2-1', tracked)
+    internal.escalatedByRequestId.set('perm-r2-1', tracked)
+
+    // Relay and bot actors MUST be rejected before queueing
+    await expect(
+      mgr.answerEscalatedWorkRequest(
+        'main-r2',
+        'perm-r2-1',
+        { optionId: 'allow-once' },
+        undefined,
+        'relay',
+      ),
+    ).rejects.toThrow()
+    await expect(
+      mgr.answerEscalatedWorkRequest(
+        'main-r2',
+        'perm-r2-1',
+        { optionId: 'allow-once' },
+        undefined,
+        'bot',
+      ),
+    ).rejects.toThrow()
+    expect(internal.heldAnswers.size).toBe(0)
+
+    // User actor queues without prematurely settling secondary card
+    const res = await mgr.answerEscalatedWorkRequest(
+      'main-r2',
+      'perm-r2-1',
+      { optionId: 'allow-once' },
+      undefined,
+      'user',
+    )
+    expect(res).toBeNull()
+    expect(settled).toHaveLength(0)
+
+    // After work-side confirmation in resumeReleased, secondary card settles
+    bot.paused = false
+    await internal.resumeReleased(bot, req)
+    expect(settled).toEqual(['perm-r2-1'])
   })
 })

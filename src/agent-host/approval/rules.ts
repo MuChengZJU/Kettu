@@ -216,14 +216,10 @@ function isReadOnlyGitStep(args: readonly string[]): boolean {
   }
   if (GIT_READ_ONLY_SUBCOMMANDS.has(sub)) return true
   if (sub === 'branch') {
-    return !rest.some(
-      (a) => /^-.*[dDmM]/.test(a) || a === '--delete' || a === '--move' || a === '--copy',
-    )
+    return isReadOnlyGitBranchArgs(rest)
   }
   if (sub === 'tag') {
-    return (
-      rest.length === 0 || rest.every((a) => a === '-l' || a === '--list' || !a.startsWith('-'))
-    )
+    return isReadOnlyGitTagArgs(rest)
   }
   if (sub === 'remote') {
     return rest.length === 0 || rest.every((a) => a === '-v' || a === '--verbose' || a === 'show')
@@ -243,6 +239,160 @@ function isReadOnlyGitStep(args: readonly string[]): boolean {
     )
   }
   return false
+}
+
+const GIT_BRANCH_RO_BOOL_FLAGS = new Set([
+  '-l',
+  '--list',
+  '-a',
+  '--all',
+  '-r',
+  '--remotes',
+  '--show-current',
+  '-v',
+  '-vv',
+  '--verbose',
+  '--abbrev',
+  '--no-abbrev',
+  '--color',
+  '--no-color',
+  '--column',
+  '--no-column',
+  '-i',
+  '--ignore-case',
+  '--merged',
+  '--no-merged',
+  '--contains',
+  '--no-contains',
+])
+
+const GIT_BRANCH_RO_VALUE_FLAGS = new Set([
+  '--contains',
+  '--no-contains',
+  '--merged',
+  '--no-merged',
+  '--points-at',
+  '--format',
+  '--sort',
+  '--abbrev',
+  '--color',
+  '--column',
+])
+
+/** True only for explicit read-only `git branch` listing/query forms (never branch creation/mutation). */
+function isReadOnlyGitBranchArgs(rest: readonly string[]): boolean {
+  if (rest.length === 0) return true
+  let hasListFlag = false
+  let hasPositional = false
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i]!
+    if (arg === '--') {
+      if (i + 1 < rest.length) hasPositional = true
+      break
+    }
+    if (!arg.startsWith('-')) {
+      hasPositional = true
+      continue
+    }
+    if (arg === '-l' || arg === '--list') {
+      hasListFlag = true
+      continue
+    }
+    if (/^-[alrvi]+$/.test(arg)) {
+      if (arg.includes('l')) hasListFlag = true
+      continue
+    }
+    const eqIdx = arg.indexOf('=')
+    if (eqIdx > 0) {
+      const flag = arg.slice(0, eqIdx)
+      if (GIT_BRANCH_RO_VALUE_FLAGS.has(flag)) continue
+      return false
+    }
+    if (GIT_BRANCH_RO_VALUE_FLAGS.has(arg)) {
+      if (i + 1 < rest.length && !rest[i + 1]!.startsWith('-')) {
+        i += 1
+        continue
+      }
+      if (GIT_BRANCH_RO_BOOL_FLAGS.has(arg)) continue
+      return false
+    }
+    if (GIT_BRANCH_RO_BOOL_FLAGS.has(arg)) continue
+    return false
+  }
+  return !hasPositional || hasListFlag
+}
+
+const GIT_TAG_RO_BOOL_FLAGS = new Set([
+  '-l',
+  '--list',
+  '-n',
+  '-i',
+  '--ignore-case',
+  '--color',
+  '--no-color',
+  '--column',
+  '--no-column',
+  '--merged',
+  '--no-merged',
+  '--contains',
+  '--no-contains',
+])
+
+const GIT_TAG_RO_VALUE_FLAGS = new Set([
+  '-n',
+  '--contains',
+  '--no-contains',
+  '--merged',
+  '--no-merged',
+  '--points-at',
+  '--format',
+  '--sort',
+  '--color',
+  '--column',
+])
+
+/** True only for explicit read-only `git tag` listing/query forms (never tag creation/deletion). */
+function isReadOnlyGitTagArgs(rest: readonly string[]): boolean {
+  if (rest.length === 0) return true
+  let hasListFlag = false
+  let hasPositional = false
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i]!
+    if (arg === '--') {
+      if (i + 1 < rest.length) hasPositional = true
+      break
+    }
+    if (!arg.startsWith('-')) {
+      hasPositional = true
+      continue
+    }
+    if (arg === '-l' || arg === '--list') {
+      hasListFlag = true
+      continue
+    }
+    if (/^-n\d+$/.test(arg)) {
+      hasListFlag = true
+      continue
+    }
+    const eqIdx = arg.indexOf('=')
+    if (eqIdx > 0) {
+      const flag = arg.slice(0, eqIdx)
+      if (GIT_TAG_RO_VALUE_FLAGS.has(flag)) continue
+      return false
+    }
+    if (GIT_TAG_RO_VALUE_FLAGS.has(arg)) {
+      if (arg === '-n') hasListFlag = true
+      if (i + 1 < rest.length && !rest[i + 1]!.startsWith('-')) {
+        i += 1
+        continue
+      }
+      if (GIT_TAG_RO_BOOL_FLAGS.has(arg)) continue
+      return false
+    }
+    if (GIT_TAG_RO_BOOL_FLAGS.has(arg)) continue
+    return false
+  }
+  return !hasPositional || hasListFlag
 }
 
 function hasWriteOrExecFlagForReadOnlyCommand(head: string, args: readonly string[]): boolean {

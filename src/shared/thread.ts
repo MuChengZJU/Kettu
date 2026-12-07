@@ -2,6 +2,7 @@
 // It never imports ACP types; only the mapper in src/agent-host/acp/ does.
 
 import { isAgentId, type AgentId } from './agents'
+import type { ApprovalAnswerActor } from './approval'
 import {
   normalizeBotAvatar,
   isBotCardFields,
@@ -2268,6 +2269,8 @@ export interface PendingPermission {
   reason?: string
   /** True when L3 hard redline matched: must be confirmed manually once by the user. */
   manualOnce?: true
+  /** Settlement actors allowed to approve this request (propagated to escalated Bot cards). */
+  allowedActors?: readonly ApprovalAnswerActor[]
   /** Rule identifier that triggered the prompt. */
   ruleId?: string
   /** Policy version active when this prompt was created. */

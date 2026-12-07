@@ -1038,14 +1038,14 @@ export interface SessionManagerDeps {
   ): void
   /** A file the user sent in one of a Bot's chats, for the Bot's space to keep. */
   botChatFileSent?(sessionId: string, name: string, bytes: Uint8Array): void
-  /** Forwards a user's answer from an escalated `bot_work_request` card in Bot main chat back to its work session. */
+  /** Forwards a user's answer from an escalated `bot_work_request` card in Bot main chat back to its work session. Returns `null` when queued awaiting work-side confirmation. */
   botWorkRequestAnswered?(
     mainSessionId: string,
     requestId: string,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
     actor?: 'user' | 'bot' | 'relay',
-  ): Promise<NonNullable<ToolEntry['permissionResult']>>
+  ): Promise<NonNullable<ToolEntry['permissionResult']> | null>
   /** Extra client ports showing a session via another surface (such as `bots.show`). */
   showingPorts?(sessionId: string): readonly string[]
   /** Notifies the host whenever a real user submits a prompt to a session (not `{ kettu: true }`). */
@@ -21466,8 +21466,8 @@ export class SessionManager {
     }
     const policyVersion =
       approvalAsk?.policyVersion ?? this.deps.approvalEngine?.getPolicyVersion() ?? 1
-    const allowBatchAutoResolve = approvalAsk ? approvalAsk.allowBatchAutoResolve : !manualOnce
-    const allowedActors: readonly ApprovalAnswerActor[] = approvalAsk
+    let allowBatchAutoResolve = approvalAsk ? approvalAsk.allowBatchAutoResolve : !manualOnce
+    let allowedActors: readonly ApprovalAnswerActor[] = approvalAsk
       ? approvalAsk.allowedActors
       : manualOnce
         ? ['user']
@@ -21499,7 +21499,14 @@ export class SessionManager {
         deviceId: null,
         explanation: effectiveReason ?? null,
       })
-      if (rec.ok) pendingAuditId = rec.event.auditId
+      if (rec.ok) {
+        pendingAuditId = rec.event.auditId
+      } else {
+        // Fail closed immediately when persisting pending_approval audit fails.
+        allowBatchAutoResolve = false
+        allowedActors = ['user']
+        options = options.filter((o) => o.kind !== 'allow_always')
+      }
     }
     return new Promise<PermissionAnswer>((resolve, reject) => {
       const onAbort = (): void => {
@@ -21552,6 +21559,9 @@ export class SessionManager {
               ...(computedRisk ? { risk: computedRisk } : {}),
               ...(effectiveReason ? { reason: effectiveReason } : {}),
               ...(manualOnce ? { manualOnce: true as const } : {}),
+              ...(!allowBatchAutoResolve || manualOnce || !allowedActors.includes('relay')
+                ? { allowedActors: [...allowedActors] }
+                : {}),
               ...(approvalAsk?.ruleId ? { ruleId: approvalAsk.ruleId } : {}),
               ...(approvalAsk ? { policyVersion } : {}),
             },
@@ -21907,13 +21917,16 @@ export class SessionManager {
           throw invalidParams(`${answer.optionId} is not an option of request ${requestId}`)
         }
         const manualOnce = workReq.permission.manualOnce === true
+        const allowedActors: readonly ApprovalAnswerActor[] =
+          workReq.permission.allowedActors ??
+          (manualOnce
+            ? ['user']
+            : ['user', 'relay', 'bot', 'batch_full_access', 'batch_session_gate'])
         this.verifyPendingAnswer(
           {
             manualOnce,
-            allowBatchAutoResolve: !manualOnce,
-            allowedActors: manualOnce
-              ? ['user']
-              : ['user', 'relay', 'bot', 'batch_full_access', 'batch_session_gate'],
+            allowBatchAutoResolve: !manualOnce && allowedActors.includes('batch_full_access'),
+            allowedActors,
           },
           actor,
           option,
@@ -21924,6 +21937,7 @@ export class SessionManager {
       return this.deps
         .botWorkRequestAnswered(sessionId, requestId, answer, device, forwardedActor)
         .then((result) => {
+          if (!result) return
           this.settleBotWorkRequestEntry(sessionId, requestId, result)
           live.answered.set(requestId, device ?? null)
           if (live.answered.size > ANSWERS_KEPT) {
@@ -22116,10 +22130,14 @@ export class SessionManager {
       const option = workReq.permission.options.find((o) => o.id === optionId)
       const plain =
         !workReq.permission.questions && !workReq.permission.plan && !workReq.permission.elicitation
+      const relayDisallowed =
+        workReq.permission.manualOnce === true ||
+        (workReq.permission.allowedActors !== undefined &&
+          !workReq.permission.allowedActors.includes('relay'))
       if (
         !plain ||
         (option?.kind !== 'allow_once' && option?.kind !== 'reject_once') ||
-        (workReq.permission.manualOnce && option?.kind === 'allow_once')
+        (relayDisallowed && option?.kind === 'allow_once')
       ) {
         throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
       }
@@ -22545,6 +22563,7 @@ export class SessionManager {
     pending: PendingRequest,
     batchActor: 'batch_full_access' | 'batch_session_gate' = 'batch_full_access',
   ): PermissionOption | null {
+    if (this.deps.approvalAudit && !this.deps.approvalAudit.isHealthy()) return null
     if (pending.manualOnce || !pending.allowBatchAutoResolve) return null
     if (!pending.allowedActors.includes(batchActor)) return null
     if (pending.questions || pending.plan || pending.elicitation || pending.nonBlocking) {
@@ -22614,6 +22633,7 @@ export class SessionManager {
    * after the user selects "Always allow in this session".
    */
   private allowPendingForSessionGate(live: Live): void {
+    if (this.deps.approvalAudit && !this.deps.approvalAudit.isHealthy()) return
     let changed = false
     for (const [requestId, pending] of [...live.permissions]) {
       const allow = this.autoAllowOptionForFullAccess(live, pending, 'batch_session_gate')
@@ -22637,6 +22657,7 @@ export class SessionManager {
    * `allow_once`, leaving questions, plans, MCP elicitations, and non-blocking cards for the user.
    */
   private allowPendingForFullAccess(root: Live): void {
+    if (this.deps.approvalAudit && !this.deps.approvalAudit.isHealthy()) return
     for (const target of this.fullAccessTargets(root)) {
       let changed = false
       for (const [requestId, pending] of [...target.permissions]) {

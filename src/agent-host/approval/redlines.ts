@@ -1,7 +1,7 @@
 // L3 hard redline evaluator. Matches always produce `manualOnce: true` and cannot be overridden
 // by upstream `safe` hints, L1 allowlists, session grants, or batch approval loops.
 
-import { realpath } from 'node:fs/promises'
+import { lstat, realpath } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { RedlineCode } from '@shared/approval'
@@ -152,8 +152,17 @@ export async function resolveSafeTempRoots(ctx: SafeTempContext): Promise<string
         continue
       }
       try {
+        // Reject `<anchor>/tmp` or `<anchor>/scratch` if it is itself a symlink, even if its
+        // target happens to be another normal directory inside the project (e.g. `tmp -> src`).
+        const entryStat = await lstat(candidate)
+        if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) {
+          continue
+        }
         const realChild = normalizePath(await realpath(candidate), null, platform, homeDir)
-        if (isStrictlyInsideDir(realChild, anchorReal, platform)) {
+        if (
+          isStrictlyInsideDir(realChild, anchorReal, platform) &&
+          compareKey(realChild, platform) === compareKey(anchoredFallback, platform)
+        ) {
           normalized.add(realChild)
         }
       } catch (error) {

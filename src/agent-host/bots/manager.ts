@@ -3876,7 +3876,7 @@ export class BotManager {
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
     actor: 'user' | 'bot' | 'relay' = 'user',
-  ): Promise<NonNullable<ToolEntry['permissionResult']>> {
+  ): Promise<NonNullable<ToolEntry['permissionResult']> | null> {
     await this.load()
     const tracked = this.escalatedByRequestId.get(requestId)
     const bot = tracked ? this.bots.get(tracked.botId) : undefined
@@ -3886,7 +3886,12 @@ export class BotManager {
     if ('optionId' in answer) {
       const opt = tracked.snapshot.permission.options.find((o) => o.id === answer.optionId)
       const isAllow = opt?.kind === 'allow_once' || opt?.kind === 'allow_always'
-      if (tracked.snapshot.permission.manualOnce === true && isAllow && actor !== 'user') {
+      const allowedActors =
+        tracked.snapshot.permission.allowedActors ??
+        (tracked.snapshot.permission.manualOnce === true
+          ? (['user'] as const)
+          : (['user', 'relay', 'bot'] as const))
+      if (isAllow && !allowedActors.includes(actor)) {
         throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
       }
       if (tracked.snapshot.permission.manualOnce === true && opt?.kind === 'allow_always') {
@@ -3899,22 +3904,14 @@ export class BotManager {
       // An approval waits for a slot like any queued work; a question's answer carries on at
       // once, since only the session can say what it answered.
       if ('optionId' in answer && (bot.paused || !this.hasConcurrencySlot(bot))) {
-        const opt = tracked.snapshot.permission.options.find((o) => o.id === answer.optionId)
-        const result: NonNullable<ToolEntry['permissionResult']> = {
-          optionId: answer.optionId,
-          kind: opt?.kind ?? 'allow_once',
-          ...(answer.note ? { note: answer.note } : {}),
-          ...(device ? { device } : {}),
-        }
         this.heldAnswers.set(req.id, {
           requestId,
           answer,
           actor,
           ...(device ? { device } : {}),
         })
-        this.deps.sessions.settleBotWorkRequestEntry?.(chatSessionId, requestId, result)
         if (req.status !== 'queued') await this.queueAgain(bot, req)
-        return result
+        return null
       }
       delete req.releasedAt
       req.status = 'waiting_user'

@@ -137,6 +137,75 @@ function expandHome(raw: string, homeDir: string, platform: Platform): string {
   return raw
 }
 
+/**
+ * Resolves `expanded` component-by-component without lexically collapsing `..` before symlinks.
+ * This ensures paths like `tmp/escape_link/../target` follow `escape_link` first, matching real
+ * OS filesystem traversal, and resolves missing tails onto the nearest existing canonical ancestor.
+ */
+async function resolvePathPreservingSymlinks(
+  expanded: string,
+  cwd: string | null,
+  platform: Platform,
+): Promise<string | null> {
+  if (!expanded || expanded.includes('\0')) return null
+  const pathApi = platform === 'win32' ? path.win32 : path.posix
+  const isAbs =
+    pathApi.isAbsolute(expanded) || (platform === 'win32' && /^[A-Za-z]:[\\/]/.test(expanded))
+  let current: string
+  let remainder: string
+  if (isAbs) {
+    const parsed = pathApi.parse(expanded)
+    current = parsed.root
+    remainder = expanded.slice(parsed.root.length)
+  } else {
+    if (!cwd) return null
+    const base = await realpathWithMissingTail(pathApi.resolve(cwd), platform)
+    if (!base) return null
+    current = base
+    remainder = expanded
+  }
+
+  const segments = remainder.split(platform === 'win32' ? /[\\/]+/ : /\/+/)
+  const missingTail: string[] = []
+  let steps = 0
+
+  for (const seg of segments) {
+    if (!seg || seg === '.') continue
+    if (++steps > 512) return null
+    if (seg === '..') {
+      if (missingTail.length > 0) {
+        missingTail.pop()
+      } else {
+        try {
+          current = await realpath(current)
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') return null
+        }
+        current = pathApi.dirname(current)
+      }
+      continue
+    }
+    if (missingTail.length > 0) {
+      missingTail.push(seg)
+      continue
+    }
+    const next = pathApi.join(current, seg)
+    try {
+      current = await realpath(next)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        missingTail.push(seg)
+      } else {
+        return null
+      }
+    }
+  }
+
+  return missingTail.length > 0 ? pathApi.join(current, ...missingTail) : current
+}
+
 /** Canonicalizes a raw path relative to `cwd` with symlink resolution and fail-closed null handling. */
 export async function buildCanonicalPathFact(
   raw: string,
@@ -161,7 +230,7 @@ export async function buildCanonicalPathFact(
   if ((platform === 'win32') !== hostIsWin) {
     return { raw, lexical, canonical: lexical }
   }
-  const canonical = await realpathWithMissingTail(lexical, platform)
+  const canonical = await resolvePathPreservingSymlinks(expanded, cwd, platform)
   return { raw, lexical, canonical }
 }
 
