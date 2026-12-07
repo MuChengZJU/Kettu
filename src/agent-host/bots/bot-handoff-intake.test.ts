@@ -690,4 +690,89 @@ describe('Messages Kettu sends to a Bot’s sessions on its own', () => {
     expect(finalReport!.text).toContain('Round 2 follow-up findings')
     expect(finalReport!.text).not.toContain('Stale round 1 findings')
   })
+
+  it('drops stale epoch deferred ready update when a follow-up starts before old readWorkReply finishes', async () => {
+    let seq = 1
+    let releaseRound1Reply!: (value: string) => void
+    const round1Reply = new Promise<string>((resolve) => {
+      releaseRound1Reply = resolve
+    })
+    const settledReports: Array<{ sessionId: string; text: string }> = []
+
+    const bridge: BotSessionBridge = {
+      createMainSession: async () => ({ sessionId: `main-${seq++}` }),
+      createWorkSession: async () => ({ sessionId: `work-${seq++}`, branch: null }),
+      sendMessage: async () => {},
+      readLatestReply: async () => round1Reply,
+      archiveSession: async () => {},
+      deleteSession: async () => {},
+      cancelSession: async () => {},
+      deliverReport: async (sessionId, text) => {
+        settledReports.push({ sessionId, text })
+      },
+      isSessionRunning: () => false,
+      isSessionActivelyRunning: () => false,
+      countBotWorkSessions: () => 0,
+      upsertReceiptJob: () => {},
+      addHandoffEntry: () => `handoff-${seq++}`,
+      updateHandoffEntry: () => {},
+    }
+
+    const manager = new BotManager({
+      userDataPath: tmpDir,
+      platform: 'darwin',
+      hostName: () => 'MacBook Pro',
+      settings: () => makeSettings(),
+      projects: () => [{ path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1 }],
+      agents: () => [fakeAgent()],
+      sessions: bridge,
+      emit: () => {},
+      reportDebounceMs: 5,
+      log: () => {},
+    })
+    managers.push(manager)
+    await manager.load()
+
+    const bot = await manager.create({
+      name: 'Dev',
+      handle: 'dev',
+      agentId: 'claude-code',
+      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
+    })
+
+    const started = await manager.handoff({
+      botId: bot.id,
+      sessionId: 'caller-1',
+      text: 'Round 1 audit',
+      title: 'Audit',
+    })
+
+    // Round 1 finishes and enters slow readWorkReply (epoch 0).
+    const round1Finish = manager.onLocalSessionUpdate({
+      sessionId: started.botSessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: Date.now(),
+    })
+    await new Promise((r) => setTimeout(r, 10))
+
+    // Another Round 1 ready update arrives while readWorkReply is in flight -> cached under epoch 0.
+    await manager.onLocalSessionUpdate({
+      sessionId: started.botSessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: Date.now() + 10,
+    })
+
+    // Follow-up bumps epoch to 1 and marks request running; NO Round 2 update arrives yet.
+    await manager.handoffFollowUp('caller-1', started.botSessionId!, 'Round 2 follow-up')
+
+    // Releasing Round 1's slow readWorkReply must NOT replay the epoch-0 deferred ready update.
+    releaseRound1Reply('Stale round 1 findings')
+    await round1Finish
+
+    expect(settledReports).toHaveLength(0)
+    const works = await manager.workOf(bot.id)
+    expect(works.find((r) => r.sessionId === started.botSessionId)?.status).toBe('running')
+  })
 })

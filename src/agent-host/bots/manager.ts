@@ -1218,10 +1218,10 @@ export class BotManager {
   private readonly readingWorkReply = new Set<string>()
   /** Monotonic execution round counter per request so slow readWorkReply never settles a newer round. */
   private readonly requestEpochs = new Map<string, number>()
-  /** Latest session state update received while `readingWorkReply` held the request. */
+  /** Latest session state update received while `readingWorkReply` held the request, tagged by round epoch. */
   private readonly deferredSessionStates = new Map<
     string,
-    Parameters<BotManager['applySessionState']>[1]
+    { epoch: number; update: Parameters<BotManager['applySessionState']>[1] }
   >()
   /** Request IDs whose in-flight delivery was interrupted by `beginSessionStop`. */
   private readonly suppressedDeliveries = new Set<string>()
@@ -10597,7 +10597,10 @@ export class BotManager {
       return
     }
     if (this.readingWorkReply.has(request.id)) {
-      this.deferredSessionStates.set(request.id, update)
+      this.deferredSessionStates.set(request.id, {
+        epoch: this.requestEpoch(request.id),
+        update,
+      })
       return
     }
     const cutBefore = request.cutAt
@@ -10747,11 +10750,12 @@ export class BotManager {
             } finally {
               this.readingWorkReply.delete(request.id)
             }
-            if (this.requestEpoch(request.id) !== epoch) {
+            const currentEpoch = this.requestEpoch(request.id)
+            if (currentEpoch !== epoch) {
               const deferred = this.deferredSessionStates.get(request.id)
               this.deferredSessionStates.delete(request.id)
-              if (deferred && !this.disposed) {
-                await this.applySessionState(request, deferred)
+              if (deferred && deferred.epoch === currentEpoch && !this.disposed) {
+                await this.applySessionState(request, deferred.update)
               }
               return
             }
@@ -11989,11 +11993,12 @@ export class BotManager {
       } finally {
         this.readingWorkReply.delete(parent.id)
       }
-      if (this.requestEpoch(parent.id) !== epoch) {
+      const currentEpoch = this.requestEpoch(parent.id)
+      if (currentEpoch !== epoch) {
         const deferred = this.deferredSessionStates.get(parent.id)
         this.deferredSessionStates.delete(parent.id)
-        if (deferred && !this.disposed) {
-          await this.applySessionState(parent, deferred)
+        if (deferred && deferred.epoch === currentEpoch && !this.disposed) {
+          await this.applySessionState(parent, deferred.update)
         }
         return
       }
