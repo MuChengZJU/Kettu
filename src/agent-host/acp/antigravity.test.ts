@@ -4726,4 +4726,109 @@ describe("agy's steered /compact and error notices", () => {
       await fs.rm(fakeHome, { recursive: true, force: true })
     }
   })
+
+  it('enforces exact 65,536-byte serialized JSON-RPC line cap on transport writes for prompt and steering', async () => {
+    const app = agent({ name: 'agy' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true },
+        agentInfo: { name: 'agy', version: '1.5.9' },
+      }))
+      .onRequest(methods.agent.session.new, () => ({ sessionId: 'agy-cap-1' }))
+      .onRequest(methods.agent.session.prompt, () => ({ stopReason: 'end_turn' }))
+      .onRequest('_session/steering', (params) => params, () => ({ outcome: 'injected' }))
+
+    const baseTransport = inProcessTransport(app)
+    const writtenLines: string[] = []
+    const rawWriter = baseTransport.stream.writable.getWriter()
+    const capturingTransport = {
+      ...baseTransport,
+      stream: {
+        readable: baseTransport.stream.readable,
+        writable: new WritableStream({
+          write(msg) {
+            writtenLines.push(`${JSON.stringify(msg)}\n`)
+            return rawWriter.write(msg)
+          },
+          close: () => rawWriter.close(),
+          abort: (reason) => rawWriter.abort(reason),
+        }),
+      },
+    }
+
+    const connection = AcpConnection.connect(capturingTransport, {
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      traffic: () => {},
+      account: () => {},
+      signInShown: () => {},
+      ignored: () => {},
+      log: () => {},
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+
+    let nextId = (JSON.parse(writtenLines.at(-1)!).id as number) + 1
+    const exactFrameText = (
+      method: 'session/prompt' | '_session/steering',
+      id: number,
+      targetBytes: number,
+    ): string => {
+      const params =
+        method === '_session/steering'
+          ? {
+              sessionId,
+              prompt: [{ type: 'text', text: '' }],
+              _meta: { steering: { idleBehavior: 'promptRequired' } },
+            }
+          : { sessionId, prompt: [{ type: 'text', text: '' }] }
+      const overhead = Buffer.byteLength(
+        `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`,
+        'utf8',
+      )
+      return 'a'.repeat(targetBytes - overhead)
+    }
+
+    // 1. session/prompt: 65,535 and 65,536 pass; 65,537 is rejected before transport write.
+    await connection.prompt(sessionId, text(exactFrameText('session/prompt', nextId++, 65_535)))
+    expect(Buffer.byteLength(writtenLines.at(-1)!, 'utf8')).toBe(65_535)
+
+    await connection.prompt(sessionId, text(exactFrameText('session/prompt', nextId++, 65_536)))
+    expect(Buffer.byteLength(writtenLines.at(-1)!, 'utf8')).toBe(65_536)
+
+    const countBeforeRejectedPrompt = writtenLines.length
+    await expect(
+      connection.prompt(sessionId, text(exactFrameText('session/prompt', nextId++, 65_537))),
+    ).rejects.toMatchObject({ code: -32602 })
+    expect(writtenLines).toHaveLength(countBeforeRejectedPrompt)
+
+    // Connection remains healthy after rejecting an oversized prompt.
+    await connection.prompt(sessionId, text('prompt still works'))
+    nextId++
+    expect(writtenLines).toHaveLength(countBeforeRejectedPrompt + 1)
+
+    // 2. _session/steering: 65,535 and 65,536 pass; 65,537 is rejected before transport write.
+    expect(
+      await connection.steer(sessionId, text(exactFrameText('_session/steering', nextId++, 65_535))),
+    ).toBe('injected')
+    expect(Buffer.byteLength(writtenLines.at(-1)!, 'utf8')).toBe(65_535)
+
+    expect(
+      await connection.steer(sessionId, text(exactFrameText('_session/steering', nextId++, 65_536))),
+    ).toBe('injected')
+    expect(Buffer.byteLength(writtenLines.at(-1)!, 'utf8')).toBe(65_536)
+
+    const countBeforeRejectedSteer = writtenLines.length
+    await expect(
+      connection.steer(sessionId, text(exactFrameText('_session/steering', nextId++, 65_537))),
+    ).rejects.toMatchObject({ code: -32602 })
+    expect(writtenLines).toHaveLength(countBeforeRejectedSteer)
+
+    // Connection remains healthy after rejecting an oversized steer.
+    expect(await connection.steer(sessionId, text('steer still works'))).toBe('injected')
+    expect(writtenLines).toHaveLength(countBeforeRejectedSteer + 1)
+
+    connection.close()
+  })
 })

@@ -1495,6 +1495,8 @@ export interface BotRequest {
   requestedMode?: string | null
   /** Optional speed tier forwarded from `start_session(service_tier: ...)`. */
   serviceTier?: string | null
+  /** Set when the caller explicitly requested `worktree: false` so offline/queued retries preserve it. */
+  noWorktree?: true
   worktree: boolean
   branch: string | null
   /** Real session ID created on the target host once dispatched. */

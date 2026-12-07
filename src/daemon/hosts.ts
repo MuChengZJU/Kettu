@@ -74,6 +74,7 @@ import type { MarketAccount, MarketCall, MarketCallAnswer } from '@shared/market
 import { reportBuildResult, type ReportBuildResult } from '@shared/report'
 import type { DirectSettings, SettingsFile } from '@shared/settings'
 import type { SshAuditRecord, SshSecretsPush, SshVaultSnapshot } from '@shared/ssh-vault'
+import { latestWorkSessionReply } from '../agent-host/carried-context'
 import { processControl, stopTrees, type ProcessId } from '../agent-host/process-tree'
 import { readOsSystemProxy } from '../agent-host/proxy-resolve'
 import {
@@ -1529,13 +1530,16 @@ export class Hosts {
         const snap = (await this.hostPool.call(call.hostId, 'sessions.snapshot', {
           sessionId: call.sessionId,
         })) as SessionSnapshot
-        const lastAgent = [...(snap.entries ?? [])]
-          .reverse()
-          .find((entry) => entry.kind === 'agent' && entry.markdown.trim().length > 0)
-        return {
-          ok: true,
-          data: lastAgent && lastAgent.kind === 'agent' ? lastAgent.markdown : null,
+        let reply = latestWorkSessionReply(snap.entries ?? [])
+        if (!reply) {
+          const inspected = (await this.hostPool
+            .call(call.hostId, 'sessions.toolInspect', { sessionId: call.sessionId })
+            .catch(() => null)) as { lastReply?: string | null } | null
+          if (typeof inspected?.lastReply === 'string' && inspected.lastReply.trim().length > 0) {
+            reply = inspected.lastReply
+          }
         }
+        return { ok: true, data: reply }
       }
       return { ok: false, code: 'failed', message: 'Unknown remote Bot call' }
     } catch (error) {

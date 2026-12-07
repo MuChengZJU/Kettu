@@ -1,6 +1,7 @@
 // Which of an agent's plan-limit windows hold back one of its models, and how full one is.
 
 import type { PlanLimit } from './agent-host'
+import type { HarnessId } from './agents'
 import type { ConfigOption } from './thread'
 
 type ModelFamily = 'gemini' | 'claude' | 'gpt'
@@ -112,6 +113,34 @@ function familyPoolFamilies(branches: readonly string[][]): Set<ModelFamily> {
 
 function matchesScopeBranches(own: ReadonlySet<string>, branches: readonly string[][]): boolean {
   return branches.some((branch) => branch.length > 0 && branch.every((word) => own.has(word)))
+}
+
+/**
+ * Whether `limit` is a Claude- and/or GPT-only quota pool reported under Google Antigravity or
+ * Gemini subscriptions (never matching Gemini pools, shared Gemini+Claude pools, or other harnesses).
+ */
+export function isGoogleClaudeOrGptLimit(
+  harnessId: HarnessId | null | undefined,
+  limit: Pick<PlanLimit, 'window' | 'label' | 'models'>,
+): boolean {
+  if (harnessId !== 'antigravity' && harnessId !== 'gemini') return false
+  const scope = windowParts(limit).scope
+  const listed = limit.models ?? []
+  const families = modelFamilies(words(...listed, scope ?? limit.window))
+  return (families.has('claude') || families.has('gpt')) && !families.has('gemini')
+}
+
+/**
+ * Filters plan limits for UI display surfaces only when the user enabled
+ * `usage.hideGoogleClaudeGptLimits`. Never use this for low-quota warnings or model gating.
+ */
+export function filterDisplayedPlanLimits(
+  limits: readonly PlanLimit[],
+  options: { harnessId: HarnessId | null | undefined; hideGoogleClaudeGpt?: boolean },
+): PlanLimit[] {
+  if (!options.hideGoogleClaudeGpt) return [...limits]
+  if (options.harnessId !== 'antigravity' && options.harnessId !== 'gemini') return [...limits]
+  return limits.filter((limit) => !isGoogleClaudeOrGptLimit(options.harnessId, limit))
 }
 
 /**

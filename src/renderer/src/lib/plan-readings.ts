@@ -2,6 +2,7 @@
 // agents, and every view shows the newest of those readings.
 
 import type { AgentStatus, PlanLimit, PlanResets, ResetsError } from '@shared/agent-host'
+import { filterDisplayedPlanLimits } from '@shared/plan-limits'
 import { tightestLimit } from '@shared/session-groups'
 import type { AgentId } from '@shared/thread'
 
@@ -133,9 +134,21 @@ export interface AccountAgent {
  * The agents of `hosts` by account: one signed in on several computers or agents once, the first
  * in order, with its newest reading in `readings`; an agent whose account cannot be told, as itself.
  */
+/**
+ * Stable signature of expired windows on raw (unfiltered) plan limits, used to deduplicate
+ * automatic limit refreshes so display-only filters never suppress background quota refreshes.
+ */
+export function expiredLimitsSignature(limits: readonly PlanLimit[], now: number): string {
+  return limits
+    .filter((l) => l.resetsAt !== null && l.resetsAt <= now && l.observedAt < l.resetsAt)
+    .map((l) => `${l.window}@${l.resetsAt}`)
+    .join(',')
+}
+
 export function accountAgents(
   hosts: readonly HostAgentList[],
   readings: ReadonlyMap<string, PlanReading>,
+  options?: { hideGoogleClaudeGptLimits?: boolean },
 ): AccountAgent[] {
   const found: AccountAgent[] = []
   const names = new Map<string, Set<string>>()
@@ -155,7 +168,10 @@ export function accountAgents(
         hostId,
         hostIds: [hostId],
         agent,
-        limits: newestLimits(readings, agent),
+        limits: filterDisplayedPlanLimits(newestLimits(readings, agent), {
+          harnessId: agent.harnessId,
+          hideGoogleClaudeGpt: options?.hideGoogleClaudeGptLimits,
+        }),
         resets: resetsOf(agent, hostId),
         name: agent.name,
       })

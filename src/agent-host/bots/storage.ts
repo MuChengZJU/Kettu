@@ -834,6 +834,7 @@ function parseRequest(raw: unknown): BotRequest | null {
       : {}),
     ...(isTime(o.queuedSince) ? { queuedSince: o.queuedSince } : {}),
     ...(typeof o.queueAt === 'number' && Number.isFinite(o.queueAt) ? { queueAt: o.queueAt } : {}),
+    ...(o.noWorktree === true ? { noWorktree: true as const } : {}),
     ...(o.inPlace === true ? { inPlace: true as const } : {}),
     ...(delivery ? { delivery } : {}),
   }

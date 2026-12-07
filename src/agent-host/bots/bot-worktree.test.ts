@@ -106,6 +106,8 @@ describe('Bot worktree allocation with SessionManager and real Git repos (#3902)
         type: 'select',
         value: 'default',
         choices: [
+          { value: 'plan', name: 'Plan' },
+          { value: 'build', name: 'Build' },
           { value: 'default', name: 'Ask' },
           { value: 'acceptEdits', name: 'Accept edits' },
           { value: 'auto', name: 'Auto' },
@@ -207,7 +209,7 @@ describe('Bot worktree allocation with SessionManager and real Git repos (#3902)
     const { sessions, newSessionCwds } = createHarness()
     await sessions.load()
 
-    // 1. Write-capable Bot work session gets a worktree cut from `dev` even when worktree: false is passed.
+    // 1. Write-capable Bot work session gets a worktree cut from `dev` by default.
     const writeRes = await sessions.createBotWorkSession({
       projectPath: repoDir,
       agentId: 'claude-code',
@@ -215,7 +217,6 @@ describe('Bot worktree allocation with SessionManager and real Git repos (#3902)
       prompt: 'Fix auth check',
       title: 'Fix auth check',
       level: 'write',
-      worktree: false,
       bot: makeBotRef({ requestId: 'req-write' }),
     })
     const writeSummary = sessions.summary(writeRes.sessionId)
@@ -444,5 +445,82 @@ describe('Bot worktree allocation with SessionManager and real Git repos (#3902)
     expect(git(repoDir, 'branch', '--list', dropped.worktree.branch).trim()).toBe('')
     // The user's own checkout is never touched.
     expect(git(repoDir, 'branch', '--show-current').trim()).toBe('feat/user-wip')
+  })
+
+  it('skips worktree when worktree: false or a read-only permission mode is explicitly requested', async () => {
+    const { sessions, newSessionCwds } = createHarness()
+    await sessions.load()
+
+    const noWtRes = await sessions.createBotWorkSession({
+      projectPath: repoDir,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'Edit in place',
+      title: 'Edit in place',
+      level: 'write',
+      worktree: false,
+      bot: makeBotRef({ requestId: 'req-no-wt' }),
+    })
+    expect(noWtRes.branch).toBeNull()
+    expect(sessions.summary(noWtRes.sessionId).worktree).toBeUndefined()
+    expect(newSessionCwds[0]).toBe(repoDir)
+
+    const planRes = await sessions.createBotWorkSession({
+      projectPath: repoDir,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'Audit architecture',
+      title: 'Audit architecture',
+      level: 'full',
+      mode: 'plan',
+      bot: makeBotRef({ requestId: 'req-plan' }),
+    })
+    expect(planRes.branch).toBeNull()
+    expect(sessions.summary(planRes.sessionId).worktree).toBeUndefined()
+    expect(newSessionCwds[1]).toBe(repoDir)
+
+    // Non-canonical spelling ("readonly") must NOT skip worktree isolation.
+    const invalidModeRes = await sessions.createBotWorkSession({
+      projectPath: repoDir,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'Non-canonical readonly spelling',
+      title: 'Non-canonical readonly',
+      level: 'write',
+      mode: 'readonly',
+      bot: makeBotRef({ requestId: 'req-invalid-readonly' }),
+    })
+    expect(invalidModeRes.branch).toBe('kettu/noncanonical-readonly')
+    expect(sessions.summary(invalidModeRes.sessionId).worktree).toBeDefined()
+
+    // Unknown/unranked harness requesting "plan" must fail closed and keep worktree isolation.
+    const unknownHarnessPlanRes = await sessions.createBotWorkSession({
+      projectPath: repoDir,
+      agentId: 'opencode',
+      model: null,
+      prompt: 'Unknown harness plan mode',
+      title: 'Unknown harness plan',
+      level: 'write',
+      mode: 'plan',
+      bot: makeBotRef({ requestId: 'req-unknown-harness-plan' }),
+    })
+    expect(unknownHarnessPlanRes.branch).toBe('kettu/unknown-harness-plan')
+    const unknownWt = sessions.summary(unknownHarnessPlanRes.sessionId).worktree
+    expect(unknownWt).toBeDefined()
+    expect(newSessionCwds.at(-1)).toBe(unknownWt!.path)
+
+    // Remote sessions.create with explicit worktree: false keeps the session in repoDir with branch: null.
+    const remoteNoWt = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repoDir,
+      prompt: [{ type: 'text', text: 'Remote in-place write' }],
+      title: 'Remote in-place',
+      scope: { level: 'edit', web: true },
+      bot: makeBotRef({ requestId: 'req-remote-no-wt' }),
+      worktree: false,
+    })
+    expect(remoteNoWt.branch).toBeNull()
+    expect(remoteNoWt.worktree).toBeUndefined()
+    expect(newSessionCwds.at(-1)).toBe(repoDir)
   })
 })

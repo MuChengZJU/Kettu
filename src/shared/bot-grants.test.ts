@@ -14,6 +14,7 @@ import {
   widerGrantIndices,
 } from './bot-grants'
 import type { BotGrant } from './bots'
+import { isReadOnlyPermissionMode } from './permission-modes'
 
 describe('Bot grant levels', () => {
   it('runs a session at the lowest of its grant, its entry ceiling and what was asked for', () => {
@@ -281,5 +282,40 @@ describe('wider grant detection for Bot-proposed create_bot cards', () => {
       { kind: 'ssh', serverId: 'srv-stage', level: 'exec' },
     ]
     expect(widerGrantIndices(proposed, proposerGrants, () => 'darwin')).toEqual([1, 2])
+  })
+
+  it('respects explicit worktree: false and read-only permission modes in botWorktreeForLevel', () => {
+    expect(botWorktreeForLevel('write')).toBe(true)
+    expect(botWorktreeForLevel('commands')).toBe(true)
+    expect(botWorktreeForLevel('full')).toBe(true)
+    expect(botWorktreeForLevel('read')).toBe(false)
+    expect(botWorktreeForLevel('write', { worktree: false })).toBe(false)
+    expect(botWorktreeForLevel('full', { worktree: false })).toBe(false)
+    expect(botWorktreeForLevel('write', { readOnlyMode: true })).toBe(false)
+    expect(botWorktreeForLevel('full', { readOnlyMode: true })).toBe(false)
+    expect(botWorktreeForLevel('write', { worktree: true, readOnlyMode: false })).toBe(true)
+
+    // Missing agentId or unknown/unranked harness must fail closed (false).
+    expect(isReadOnlyPermissionMode('read-only')).toBe(false)
+    expect(isReadOnlyPermissionMode('plan')).toBe(false)
+    expect(isReadOnlyPermissionMode('plan', 'opencode')).toBe(false)
+    expect(isReadOnlyPermissionMode('read-only', 'gemini')).toBe(false)
+    expect(isReadOnlyPermissionMode('read-only', 'custom-unknown' as never)).toBe(false)
+    expect(isReadOnlyPermissionMode('readonly', 'codex')).toBe(false)
+    expect(isReadOnlyPermissionMode(' PLAN ', 'claude-code')).toBe(false)
+    expect(isReadOnlyPermissionMode(' plan ', 'claude-code')).toBe(false)
+    expect(isReadOnlyPermissionMode('read-only', 'codex')).toBe(true)
+    expect(isReadOnlyPermissionMode('plan', 'codex')).toBe(false)
+    expect(isReadOnlyPermissionMode('plan', 'claude-code')).toBe(true)
+    expect(isReadOnlyPermissionMode('read-only', 'claude-code')).toBe(false)
+    expect(isReadOnlyPermissionMode('plan', 'antigravity')).toBe(true)
+    expect(isReadOnlyPermissionMode('read-only', 'antigravity')).toBe(false)
+    expect(isReadOnlyPermissionMode('plan', 'deepseek')).toBe(true)
+    expect(isReadOnlyPermissionMode('read-only', 'deepseek')).toBe(true)
+    expect(isReadOnlyPermissionMode('default', 'claude-code')).toBe(false)
+    expect(isReadOnlyPermissionMode('ask', 'claude-code')).toBe(false)
+    expect(isReadOnlyPermissionMode('full-access', 'claude-code')).toBe(false)
+    expect(isReadOnlyPermissionMode(null, 'claude-code')).toBe(false)
+    expect(isReadOnlyPermissionMode(undefined, 'claude-code')).toBe(false)
   })
 })

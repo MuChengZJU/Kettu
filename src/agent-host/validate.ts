@@ -2676,16 +2676,10 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       const id = string(o, 'id', ID_CHARS)
       const kind = o.kind
-      if (
-        kind !== undefined &&
-        kind !== 'installed' &&
-        kind !== 'builtin' &&
-        kind !== 'local'
-      ) {
+      if (kind !== undefined && kind !== 'installed' && kind !== 'builtin' && kind !== 'local') {
         throw invalidParams('kind must be installed, builtin or local')
       }
-      const path =
-        o.path !== undefined ? absolutePath(o, 'path', platform) : undefined
+      const path = o.path !== undefined ? absolutePath(o, 'path', platform) : undefined
       return {
         id,
         ...(kind !== undefined ? { kind } : {}),
@@ -2890,12 +2884,7 @@ export function createValidators(platform: Platform): Validators {
         throw invalidParams('publisher must be a valid publisher handle')
       }
       const sort = o.sort
-      if (
-        sort !== undefined &&
-        sort !== 'popular' &&
-        sort !== 'recent' &&
-        sort !== 'official'
-      ) {
+      if (sort !== undefined && sort !== 'popular' && sort !== 'recent' && sort !== 'official') {
         throw invalidParams('sort must be popular, recent or official')
       }
       const runtimeTier = o.runtimeTier
@@ -3361,7 +3350,9 @@ export function createValidators(platform: Platform): Validators {
         ...(registerProject !== undefined ? { registerProject } : {}),
         ...(from !== undefined ? { from } : {}),
         ...(remoteStartedBy !== undefined ? { remoteStartedBy } : {}),
-        ...(o.worktree !== undefined ? { worktree: worktreeRequest(o.worktree, platform) } : {}),
+        ...(o.worktree !== undefined
+          ? { worktree: o.worktree === false ? false : worktreeRequest(o.worktree, platform) }
+          : {}),
       }
     },
     'sessions.prepare': (params) => {

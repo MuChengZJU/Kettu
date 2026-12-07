@@ -16,6 +16,7 @@ import type {
   WorktreeGit,
   WorktreeInspection,
 } from './api'
+import { selectWorktreeRepositories } from './task-folder'
 
 export const SETUP_TIMEOUT_MS = 10 * 60_000
 const MAX_LOG = 256 * 1024
@@ -147,7 +148,19 @@ export class WorktreeManager {
       const bases = await Promise.all(
         projectRepositories.map((repo) => this.deps.git.defaultBase(repo).catch(() => null)),
       )
-      if (!bases.some((base) => base !== null)) return null
+      const validRepos = projectRepositories.filter((_, i) => bases[i] !== null)
+      if (validRepos.length === 0) return null
+      // Preserve single-repo fast path even if stale multi-repo settings exist; only degrade to
+      // in-place (null) for the >8 unconfigured child repos (`too_many`) case.
+      if (validRepos.length > 1) {
+        const selection = selectWorktreeRepositories({
+          available: validRepos,
+          requested: request.repositories,
+          setting: this.settings(projectPath).repositories,
+          platform: this.deps.platform,
+        })
+        if (!selection.ok && selection.reason === 'too_many') return null
+      }
     } else {
       const base = await this.deps.git.defaultBase(projectPath).catch(() => null)
       if (base === null) return null

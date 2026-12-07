@@ -1927,6 +1927,30 @@ describe('unified hop limit, cross-project listing, and Bot main dispatch', () =
       request_id: 'req-1',
       host_id: 'host-linux',
     })
+
+    // Explicit worktree: false is forwarded verbatim; omitted worktree stays undefined.
+    botDispatch.mockClear()
+    const noWt = await t.call({ sessionId: 'bot-main-1', project: '/scratch' }, 'start_session', {
+      host: 'Office Linux',
+      project: 'api',
+      prompt: 'Inspect repo in place',
+      worktree: false,
+    })
+    expect(noWt.isError).toBeUndefined()
+    expect(botDispatch).toHaveBeenCalledWith(expect.objectContaining({ worktree: false }))
+
+    botDispatch.mockClear()
+    const defaultWt = await t.call(
+      { sessionId: 'bot-main-1', project: '/scratch' },
+      'start_session',
+      {
+        host: 'Office Linux',
+        project: 'api',
+        prompt: 'Default worktree policy',
+      },
+    )
+    expect(defaultWt.isError).toBeUndefined()
+    expect(botDispatch.mock.calls[0]?.[0]).not.toHaveProperty('worktree')
   })
 
   it("resolves a project name on an offline computer from the Bot's grants there", async () => {

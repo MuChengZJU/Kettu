@@ -1,5 +1,6 @@
 import { homedir, hostname } from 'node:os'
 import { join } from 'node:path'
+import { latestWorkSessionReply } from '../agent-host/carried-context'
 import {
   app,
   BrowserWindow,
@@ -1425,13 +1426,16 @@ async function start(): Promise<void> {
         const snap = (await hostSessions.call(call.hostId, 'sessions.snapshot', {
           sessionId: call.sessionId,
         })) as SessionSnapshot
-        const lastAgent = [...(snap.entries ?? [])]
-          .reverse()
-          .find((entry) => entry.kind === 'agent' && entry.markdown.trim().length > 0)
-        return {
-          ok: true,
-          data: lastAgent && lastAgent.kind === 'agent' ? lastAgent.markdown : null,
+        let reply = latestWorkSessionReply(snap.entries ?? [])
+        if (!reply) {
+          const inspected = (await hostSessions
+            .call(call.hostId, 'sessions.toolInspect', { sessionId: call.sessionId })
+            .catch(() => null)) as { lastReply?: string | null } | null
+          if (typeof inspected?.lastReply === 'string' && inspected.lastReply.trim().length > 0) {
+            reply = inspected.lastReply
+          }
         }
+        return { ok: true, data: reply }
       }
       return { ok: false, code: 'failed', message: 'Unknown remote Bot call' }
     } catch (error) {
