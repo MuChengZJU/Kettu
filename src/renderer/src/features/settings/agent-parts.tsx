@@ -12,6 +12,7 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { AgentStatus, AgentTask, PlanLimit } from '@shared/agent-host'
+import { filterDisplayedPlanLimits } from '@shared/plan-limits'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { useRefresh } from '@renderer/components/refresh'
 import { FIX_URLS, type ProblemFix } from '@renderer/features/agents/harness-problem'
@@ -397,9 +398,10 @@ export function UsageGroup({
   reading: boolean
   running: boolean
 }) {
-  const { request } = useHostScope()
+  const { request, useSettingsStore } = useHostScope()
   const { t } = useTranslation(['settings', 'composer'])
   const view = useLimitView()
+  const hideGoogleClaudeGpt = useSettingsStore((s) => s.settings.usage.hideGoogleClaudeGptLimits)
   const now = useNow()
   const [act, busy, error] = useAction()
   const [expiredRefreshing, setExpiredRefreshing] = useState(false)
@@ -407,7 +409,10 @@ export function UsageGroup({
   const [refreshError, setRefreshError] = useState<string | null>(null)
   const readings = usePlanReadings()
   // The account's newest reading, which may be another host's.
-  const limits = newestLimits(readings, status)
+  const limits = filterDisplayedPlanLimits(newestLimits(readings, status), {
+    harnessId: status.harnessId,
+    hideGoogleClaudeGpt,
+  })
   const observed = Math.max(0, ...limits.map((l) => l.observedAt)) || null
   const readable = limitsReadable(status)
   // 识别重置时刻已过但仍停留在旧快照的窗口，停留页面或刚进入页面时立刻自动补刷。

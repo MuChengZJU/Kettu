@@ -17,7 +17,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui
 import { useHostInfo } from '@renderer/features/session/composer/host-info'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { countdown, planReset } from '@renderer/features/sidebar/plan-usage'
-import { useLimitView } from '@renderer/hooks/use-limit-view'
+import { useHideGoogleClaudeGptLimits, useLimitView } from '@renderer/hooks/use-limit-view'
 import {
   balanceLabel,
   limitLabel,
@@ -119,7 +119,10 @@ function HostPlanLimits({ used }: { used: Readonly<Record<string, readonly Agent
       )
     }
   }, [toRead])
-  const { cards, unreported, limitsOff } = usageCards(shownHosts, readings, used, reads, now)
+  const hideGoogleClaudeGptLimits = useHideGoogleClaudeGptLimits()
+  const { cards, unreported, limitsOff } = usageCards(shownHosts, readings, used, reads, now, {
+    hideGoogleClaudeGptLimits,
+  })
   // 停留 Usage 页期间若任意卡片的重置窗口到期，立即按窗口签名去重触发补刷。
   const expiredRef = useRef<Map<string, string>>(new Map())
   const expiredTokens = cards

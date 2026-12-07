@@ -2,6 +2,7 @@
 // folder and a name, with its account, sign-in, API key, usage and configuration. Installs and
 // updates are Settings > Harnesses'.
 
+import { filterDisplayedPlanLimits } from '@shared/plan-limits'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react'
 import {
   Add01Icon,
@@ -222,14 +223,22 @@ function accountIdentity(
 
 /** One agent in the list: its name, then its account and plan, and its plan usage at the end. */
 export function AgentListItem({ status }: { status: AgentStatus }) {
+  const { useSettingsStore } = useHostScope()
   const { t } = useTranslation('settings')
   const dot = useScopedDot(status)
   const hasOthers = useHasOtherAgents(status)
   const now = useNow()
   const ready = readiness(status)
   const reading = useAgentReads(status)
+  const hideGoogleClaudeGpt = useSettingsStore((s) => s.settings.usage.hideGoogleClaudeGptLimits)
   const account = status.account?.kind === 'none' ? null : status.account
-  const limits = currentLimits(newestLimits(usePlanReadings(), status), now)
+  const limits = currentLimits(
+    filterDisplayedPlanLimits(newestLimits(usePlanReadings(), status), {
+      harnessId: status.harnessId,
+      hideGoogleClaudeGpt,
+    }),
+    now,
+  )
   const off = status.disabled === true
   const identity = accountIdentity(status, account, ready, reading, (key) => t(key))
   const blocked = ready.kind === 'missing' || ready.kind === 'failed'
