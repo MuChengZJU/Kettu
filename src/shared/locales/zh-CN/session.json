@@ -248,6 +248,9 @@
       "rejectOnce": "已拒绝",
       "rejectAlways": "已始终拒绝",
       "allowedByRoutine": "由定时任务允许",
+      "allowedByPolicy": "已自动放行",
+      "allowedByPolicyWithNote": "已自动放行 · {{note}}",
+      "redlineSeal": "红线操作 · 仅限单次人工确认",
       "deniedOutsideScope": "超出可自动处理的范围，已自动拒绝",
       "allowedWithinBot": "在 {{name}} 的级别内允许",
       "allowedWithinBotUnnamed": "在 Bot 的级别内允许",
@@ -983,34 +986,13 @@
       "named": "{{hello}}，{{name}}",
       "first": "你好，我是 Kettu",
       "lines": {
-        "morning": [
-          "今天从哪儿开始？",
-          "先做哪件事？"
-        ],
-        "afternoon": [
-          "接着做点什么？",
-          "适合啃块硬骨头"
-        ],
-        "evening": [
-          "还有要收尾的吗？",
-          "今天辛苦了"
-        ],
-        "late": [
-          "慢慢来",
-          "做完这件就休息"
-        ],
-        "monday": [
-          "新的一周，先做什么？",
-          "周一，慢慢进入状态"
-        ],
-        "friday": [
-          "周五了，收个尾",
-          "这周辛苦了"
-        ],
-        "weekend": [
-          "周末也在忙？",
-          "周末，做点轻松的"
-        ]
+        "morning": ["今天从哪儿开始？", "先做哪件事？"],
+        "afternoon": ["接着做点什么？", "适合啃块硬骨头"],
+        "evening": ["还有要收尾的吗？", "今天辛苦了"],
+        "late": ["慢慢来", "做完这件就休息"],
+        "monday": ["新的一周，先做什么？", "周一，慢慢进入状态"],
+        "friday": ["周五了，收个尾", "这周辛苦了"],
+        "weekend": ["周末也在忙？", "周末，做点轻松的"]
       }
     },
     "branchHint": "会话从这个分支开始",
