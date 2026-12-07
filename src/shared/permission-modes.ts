@@ -20,6 +20,9 @@ import {
 /** Kettu-synthesized option id for session-scoped "Always allow in this session". */
 export const KETTU_ALLOW_SESSION_OPTION_ID = '__kettu_allow_session__'
 
+/** Kettu-synthesized option id for persistent "Always allow" written back to ApprovalSettings. */
+export const KETTU_ALLOW_PERSIST_OPTION_ID = '__kettu_allow_persist__'
+
 /** Cross-harness workflow permission tiers ordered narrow to wide (matching ModeRank 1..4). */
 export const WORKFLOW_PERMISSION_MODES = ['ask', 'accept-edits', 'auto', 'full-access'] as const
 export type WorkflowPermissionMode = (typeof WORKFLOW_PERMISSION_MODES)[number]

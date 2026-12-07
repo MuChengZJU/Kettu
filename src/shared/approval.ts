@@ -141,6 +141,11 @@ export function normalizeApprovalSettings(raw: unknown): ApprovalSettings {
   }
 }
 
+/** A persistent allowlist grant written back to ApprovalSettings when user clicks "Always allow". */
+export type PersistentApprovalGrant =
+  | { readonly kind: 'mcp_server'; readonly server: string; readonly label: string }
+  | { readonly kind: 'command_prefix'; readonly prefix: string; readonly label: string }
+
 /** Merges a partial approval patch on top of a base ApprovalSettings object. */
 export function mergeApprovalSettings(
   base: ApprovalSettings,
@@ -151,4 +156,64 @@ export function mergeApprovalSettings(
     ...base,
     ...patch,
   })
+}
+
+export interface ApplyPersistentGrantResult {
+  readonly settings: ApprovalSettings
+  readonly added: boolean
+  readonly alreadyPresent: boolean
+  readonly full: boolean
+}
+
+/**
+ * Applies a single persistent grant onto ApprovalSettings and reports whether it was added,
+ * already present, or rejected due to list capacity (`MAX_LIST_ITEMS`).
+ */
+export function applyPersistentApprovalGrantDetailed(
+  base: ApprovalSettings,
+  grant: PersistentApprovalGrant,
+): ApplyPersistentGrantResult {
+  const current = normalizeApprovalSettings(base)
+  if (grant.kind === 'mcp_server') {
+    const server = grant.server.trim()
+    if (!server || server.length > MAX_ITEM_LENGTH) {
+      return { settings: current, added: false, alreadyPresent: false, full: false }
+    }
+    const lower = server.toLowerCase()
+    if (current.trustedMcpServers.some((s) => s.toLowerCase() === lower)) {
+      return { settings: current, added: false, alreadyPresent: true, full: false }
+    }
+    if (current.trustedMcpServers.length >= MAX_LIST_ITEMS) {
+      return { settings: current, added: false, alreadyPresent: false, full: true }
+    }
+    const settings = normalizeApprovalSettings({
+      ...current,
+      trustedMcpServers: [...current.trustedMcpServers, server],
+    })
+    return { settings, added: true, alreadyPresent: false, full: false }
+  }
+  const prefix = grant.prefix.trim()
+  if (!prefix || prefix.length > MAX_ITEM_LENGTH) {
+    return { settings: current, added: false, alreadyPresent: false, full: false }
+  }
+  const lower = prefix.toLowerCase()
+  if (current.allowedCommandPrefixes.some((p) => p.toLowerCase() === lower)) {
+    return { settings: current, added: false, alreadyPresent: true, full: false }
+  }
+  if (current.allowedCommandPrefixes.length >= MAX_LIST_ITEMS) {
+    return { settings: current, added: false, alreadyPresent: false, full: true }
+  }
+  const settings = normalizeApprovalSettings({
+    ...current,
+    allowedCommandPrefixes: [...current.allowedCommandPrefixes, prefix],
+  })
+  return { settings, added: true, alreadyPresent: false, full: false }
+}
+
+/** Applies a single persistent grant onto ApprovalSettings with normalization and deduplication. */
+export function applyPersistentApprovalGrant(
+  base: ApprovalSettings,
+  grant: PersistentApprovalGrant,
+): ApprovalSettings {
+  return applyPersistentApprovalGrantDetailed(base, grant).settings
 }

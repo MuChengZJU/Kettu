@@ -9,6 +9,7 @@ import type { ArtifactExportFormat, ArtifactTypeInfo, ExportedFile } from './art
 import type { SheetResults } from './artifact-sheet'
 import type { AttachmentGrant } from './attachments'
 import type { WelcomeApprovalInfo } from './approval'
+import type { PersistentApprovalGrant } from './approval'
 import type { BotRemoteAnswer, BotRemoteCall, BotRemoteEvent } from './bots'
 import type { HostBridgeAnswer, HostBridgeCall, HostBridgeEvent } from './host-dispatch'
 import type {
@@ -310,7 +311,9 @@ export interface SettingsSnapshot {
 
 /** `plugins`: the change is the plugin service's own, the only one that may remove a plugin's items. */
 export type SettingsCall =
-  { kind: 'read' } | { kind: 'change'; patch: SettingsPatch; plugins?: true }
+  | { kind: 'read' }
+  | { kind: 'change'; patch: SettingsPatch; plugins?: true }
+  | { kind: 'append_approval_grant'; grant: PersistentApprovalGrant }
 
 /** The snapshot after the call, or why the owner refused the change, which changed nothing. */
 export type SettingsCallAnswer = { result: SettingsSnapshot } | { error: string }

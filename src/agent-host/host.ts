@@ -204,7 +204,7 @@ import { writePullRequestDraft } from './pull-request-draft'
 import { lightTarget } from './light-model'
 import { reportDraftPrompt, writeReportDraft } from './report-draft'
 import { runThoughtTranslationWithFallback } from './thought-translation'
-import { normalizeApprovalSettings } from '@shared/approval'
+import { normalizeApprovalSettings, type PersistentApprovalGrant } from '@shared/approval'
 import { ApprovalAuditLog } from './approval/audit'
 import { ApprovalEngine } from './approval/engine'
 import { Diagnostics } from './diagnostics'
@@ -1100,6 +1100,7 @@ export class AgentHost {
   private readonly catalog: readonly AgentDefinition[]
   private readonly approvalAudit: ApprovalAuditLog
   private readonly approvalEngine: ApprovalEngine
+  private persistApprovalQueue: Promise<void> = Promise.resolve()
 
   private constructor(private readonly options: HostOptions) {
     const { platform } = options
@@ -2346,6 +2347,7 @@ export class AgentHost {
       userDataPath: options.userDataPath,
       approvalEngine: this.approvalEngine,
       approvalAudit: this.approvalAudit,
+      persistApprovalGrant: (grant) => this.persistApprovalGrant(grant),
       agents: this.agents,
       projects: this.projects,
       scratch: this.scratch,
@@ -4025,6 +4027,21 @@ export class AgentHost {
   /** Effective display name of this computer: custom `remote.name` when set, else OS hostname. */
   private localHostName(): string {
     return this.settings.hostName?.trim() || os.hostname()
+  }
+
+  /**
+   * Atomically appends a user-approved MCP/command grant in the settings owner, waits for disk
+   * flush confirmation, and only then publishes the committed snapshot to RuleEngine.
+   */
+  private persistApprovalGrant(grant: PersistentApprovalGrant): Promise<void> {
+    const run = this.persistApprovalQueue.then(async () => {
+      const snap = await this.settingsCall({ kind: 'append_approval_grant', grant })
+      const committed = normalizeApprovalSettings(snap.file.approval)
+      this.approvalEngine.updateSettings(committed)
+      this.settings = { ...this.settings, approval: committed }
+    })
+    this.persistApprovalQueue = run.catch(() => {})
+    return run
   }
 
   /** `host:settings`: binary overrides, the proxy and background fetch, applied live. */

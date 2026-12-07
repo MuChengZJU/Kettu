@@ -3,7 +3,10 @@
 
 import { createHash } from 'node:crypto'
 import type { ApprovalAnswerActor, ApprovalSettings, RedlineCode } from '@shared/approval'
-import { KETTU_ALLOW_SESSION_OPTION_ID } from '@shared/permission-modes'
+import {
+  KETTU_ALLOW_PERSIST_OPTION_ID,
+  KETTU_ALLOW_SESSION_OPTION_ID,
+} from '@shared/permission-modes'
 import type { PermissionOption } from '@shared/thread'
 import { SESSION_ALLOW_OPTION_ID, type AgyAskRule } from '../acp/agy-auto-policy'
 import { redactSecrets, type ApprovalAuditLog } from './audit'
@@ -86,6 +89,8 @@ export interface EngineEvaluateInput {
   readonly safeTemp: SafeTempContext
   readonly adapterCandidate?: AdapterCandidate
   readonly agyUserAskRules?: readonly AgyAskRule[]
+  readonly agyUserAllowRules?: readonly AgyAskRule[]
+  readonly autoAllowedTools?: ReadonlySet<string>
   readonly hardDenyPatterns?: readonly string[]
 }
 
@@ -97,6 +102,7 @@ export function filterManualOnceOptions(options: readonly PermissionOption[]): P
     (opt) =>
       opt.kind !== 'allow_always' &&
       opt.id !== KETTU_ALLOW_SESSION_OPTION_ID &&
+      opt.id !== KETTU_ALLOW_PERSIST_OPTION_ID &&
       opt.id !== SESSION_ALLOW_OPTION_ID,
   )
 }
@@ -226,6 +232,8 @@ export class ApprovalEngine {
       safeTemp: input.safeTemp,
       adapterCandidate: input.adapterCandidate,
       agyUserAskRules: input.agyUserAskRules,
+      agyUserAllowRules: input.agyUserAllowRules,
+      autoAllowedTools: input.autoAllowedTools,
       allowOnceOptionId: allowOnceId,
       hardDenyPatterns: input.hardDenyPatterns,
     })

@@ -63,9 +63,37 @@ export interface ApprovalFacts {
   }
   readonly urls: readonly string[]
   readonly mcp: McpFact | null
+  /** Extra capabilities requested alongside the tool call (e.g. Codex `network`, `unverified_file_change`). */
+  readonly extraCapabilities?: readonly string[]
   /** Lower-bound risk hint only: `destructive` triggers L3; `safe` never overrides local L3. */
   readonly upstreamRisk?: 'safe' | 'risky' | 'destructive'
   readonly completeness: FactsCompleteness
+}
+
+const ENV_ASSIGNMENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/
+const SAFE_PLAIN_ENV_VAR_RE =
+  /^(?:CI|NODE_ENV|DEBUG|PORT|HOST|TZ|LANG|LANGUAGE|LC_[A-Z]+|TERM|COLUMNS|LINES|FORCE_COLOR|NO_COLOR|CLICOLOR(?:_FORCE)?|VERBOSE|LOG_LEVEL|RUST_LOG|RUST_BACKTRACE|PYTHONUNBUFFERED|PYTHONDONTWRITEBYTECODE|NODE_NO_WARNINGS|GOOS|GOARCH|CGO_ENABLED|(?:VITE|NEXT_PUBLIC|REACT_APP|PUBLIC)_[A-Z0-9_]+)$/
+
+/**
+ * Strips leading explicitly harmless `KEY=VAL` env assignments (e.g. `CI=1`) from a command step
+ * so L3 and L1 inspect the exact same executable head. Any variable outside the strict allowlist
+ * (including `npm_config_script_shell`, `LD_PRELOAD`, `GIT_SSH_COMMAND`, etc.) is flagged as
+ * `dangerousEnv`.
+ */
+export function normalizeEnvPrefixedStep(step: readonly string[]): {
+  readonly step: readonly string[]
+  readonly dangerousEnv: string | null
+} {
+  let i = 0
+  while (i < step.length) {
+    const match = ENV_ASSIGNMENT_RE.exec(step[i]!)
+    if (!match) break
+    if (!SAFE_PLAIN_ENV_VAR_RE.test(match[1]!)) {
+      return { step: step.slice(i), dangerousEnv: match[1]! }
+    }
+    i += 1
+  }
+  return { step: step.slice(i), dangerousEnv: null }
 }
 
 const AGY_FAST_READ_TOOLS = new Set(['batch_search', 'read_slices', 'quick_outline'])
@@ -685,6 +713,7 @@ export interface BuildApprovalFactsInput {
   urls?: readonly string[]
   knownMcpServers?: readonly string[]
   mcpHints?: McpToolHints
+  extraCapabilities?: readonly string[]
   upstreamRisk?: 'safe' | 'risky' | 'destructive'
   completeness?: FactsCompleteness
 }
@@ -779,6 +808,9 @@ export async function buildApprovalFacts(input: BuildApprovalFactsInput): Promis
     },
     urls,
     mcp,
+    ...(input.extraCapabilities && input.extraCapabilities.length > 0
+      ? { extraCapabilities: [...input.extraCapabilities] }
+      : {}),
     ...(input.upstreamRisk ? { upstreamRisk: input.upstreamRisk } : {}),
     completeness,
   }
