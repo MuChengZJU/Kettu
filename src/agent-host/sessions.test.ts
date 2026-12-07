@@ -3,11 +3,13 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { agent, methods, RequestError } from '@agentclientprotocol/sdk/unstable'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ANTIGRAVITY_PROMPT_WIRE_BYTES } from '@shared/attachments'
 import { KETTU_ALLOW_SESSION_OPTION_ID } from '@shared/permission-modes'
 import type { AgentId, ConfigOption, StopReason, ThreadEntry } from '@shared/thread'
 import { AcpConnection, inProcessTransport } from './acp/connection'
 import { agentOptionsFile, AgentOptionsStore } from './agent-options'
 import type { AgentManager } from './agents'
+import { Attachments, toArrayBuffer } from './attachments'
 import { CLAUDE_CODE } from './catalog'
 import { claudeSdkDriver } from './claude/driver'
 import type { SdkMessage } from './claude/sdk'
@@ -87,6 +89,7 @@ function manager(
     diagnostics?: Diagnostics
     events?: Partial<SessionEvents>
     scratch?: ScratchFolders
+    attachments?: Attachments
   } = {},
 ) {
   const added: string[] = []
@@ -138,6 +141,7 @@ function manager(
     ...(extra.botMainContext ? { botMainContext: extra.botMainContext } : {}),
     ...(extra.mcp ? { mcp: extra.mcp } : {}),
     ...(extra.task ? { task: extra.task } : {}),
+    ...(extra.attachments ? { attachments: extra.attachments } : {}),
   } satisfies ConstructorParameters<typeof SessionManager>[0]
   const sessions = new SessionManager(deps)
   managers.push(sessions)
@@ -13695,5 +13699,176 @@ describe('worktree teardown releases closed shared-process sessions and supports
     } finally {
       sessions.shutdown()
     }
+  })
+})
+
+describe('antigravity 64 KiB inline prompt budget', () => {
+  it('caps antigravity and antigravity~* inline prompt payloads to 64 KiB across first send, direct image, and resend while leaving claude-code uncapped', async () => {
+    const sentPrompts: Array<{ sessionId: string; blocks: unknown[] }> = []
+    let nextAcp = 1
+    const capabilities = {
+      loadSession: false,
+      prompt: { image: true, audio: false, embeddedContext: true },
+      steering: false,
+    }
+    const fakeConnection = {
+      capabilities,
+      newSession: async () => ({
+        sessionId: `acp-${nextAcp++}`,
+        config: [],
+      }),
+      loadSession: async () => ({ config: [] }),
+      prompt: async (sessionId: string, blocks: unknown[]) => {
+        sentPrompts.push({ sessionId, blocks })
+        return { stopReason: 'end_turn' as StopReason }
+      },
+      cancel: async () => {},
+      closeSession: async () => {},
+      register: () => {},
+      unregister: () => {},
+    } as unknown as AgentConnection
+
+    const runtime = {
+      init: { capabilities },
+      connection: fakeConnection,
+    }
+
+    const store = new Attachments({ userDataPath: path.join(dir, 'att'), log })
+    await store.load()
+
+    const { sessions } = manager(
+      {},
+      {
+        attachments: store,
+        agents: {
+          name: () => 'Antigravity',
+          has: () => true,
+          hasContext: () => false,
+          isDisabled: () => false,
+          assertEnabled: () => {},
+          signedIn: () => {},
+          authRequired: () => {},
+          status: () => ({ state: 'ready', capabilities, limits: [] }),
+          ensureReady: async () => runtime,
+          runtime: () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+
+    const waitIdle = async (sessionId: string) => {
+      for (let i = 0; i < 100; i++) {
+        if (sessions.summary(sessionId).status === 'ready') return
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      throw new Error('session did not become ready')
+    }
+
+    const agy = await sessions.create({ agentId: 'antigravity~20x', projectPath: dir })
+
+    // 1. Cumulative multi-attachment >64 KiB on antigravity~20x.
+    const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const img1Bytes = Buffer.alloc(30_000, 0x42)
+    pngHeader.copy(img1Bytes, 0)
+    const img2Bytes = Buffer.alloc(30_000, 0x43)
+    pngHeader.copy(img2Bytes, 0)
+    const a1 = await store.add(
+      {
+        bytes: toArrayBuffer(img1Bytes),
+        mimeType: 'image/png',
+        name: 'first.png',
+      },
+      null,
+    )
+    const a2 = await store.add(
+      {
+        bytes: toArrayBuffer(img2Bytes),
+        mimeType: 'image/png',
+        name: 'second.png',
+      },
+      null,
+    )
+    await sessions.prompt(agy.id, [
+      { type: 'text', text: 'check both images' },
+      { type: 'ref', ref: { kind: 'attachment', attachment: a1 } },
+      { type: 'ref', ref: { kind: 'attachment', attachment: a2 } },
+    ])
+    await waitIdle(agy.id)
+
+    const firstFrame = sentPrompts.at(-1)!.blocks as Array<{ type: string; text?: string }>
+    expect(Buffer.byteLength(JSON.stringify(firstFrame), 'utf8')).toBeLessThanOrEqual(
+      ANTIGRAVITY_PROMPT_WIRE_BYTES,
+    )
+    expect(firstFrame.some((b) => b.type === 'resource_link')).toBe(true)
+    expect(
+      firstFrame.some((b) => b.type === 'text' && b.text?.includes('64 KiB inline limit')),
+    ).toBe(true)
+
+    // 2. Direct remote image ref exceeding 64 KiB degrades to resource_link.
+    const directImg = Buffer.alloc(55_000, 0x44)
+    pngHeader.copy(directImg, 0)
+    await sessions.prompt(agy.id, [
+      { type: 'text', text: 'mobile screenshot' },
+      {
+        type: 'ref',
+        ref: { kind: 'image', mimeType: 'image/png', data: directImg.toString('base64') },
+      },
+    ])
+    await waitIdle(agy.id)
+
+    const directFrame = sentPrompts.at(-1)!.blocks as Array<{ type: string; text?: string }>
+    expect(Buffer.byteLength(JSON.stringify(directFrame), 'utf8')).toBeLessThanOrEqual(
+      ANTIGRAVITY_PROMPT_WIRE_BYTES,
+    )
+    expect(directFrame.some((b) => b.type === 'resource_link')).toBe(true)
+    expect(directFrame.some((b) => b.type === 'image')).toBe(false)
+
+    // 3. Claude Code keeps 100 KiB text file embedded unchanged.
+    const claude = await sessions.create({ agentId: 'claude-code', projectPath: dir })
+    const bigFile = path.join(dir, 'large-notes.txt')
+    await writeFile(bigFile, 'z'.repeat(100_000), 'utf8')
+    store.grant([{ grantId: 'grant-claude', path: bigFile, kind: 'file' }])
+    const fileAtt = await store.add({ grantId: 'grant-claude' }, null)
+    await sessions.prompt(claude.id, [
+      { type: 'text', text: 'read this' },
+      { type: 'ref', ref: { kind: 'attachment', attachment: fileAtt } },
+    ])
+    await waitIdle(claude.id)
+
+    const claudeFrame = sentPrompts.at(-1)!.blocks as Array<{ type: string }>
+    expect(claudeFrame.some((b) => b.type === 'resource')).toBe(true)
+
+    // 4. Historical resend (`sessions.retry` after transient prompt failure) >64 KiB degrades safely.
+    const largePaste = Buffer.from('p'.repeat(70_000), 'utf8')
+    const pasteAtt = await store.add(
+      { bytes: toArrayBuffer(largePaste), mimeType: 'text/plain', name: 'history-paste.txt' },
+      null,
+    )
+    let failNextPrompt = true
+    const origPrompt = fakeConnection.prompt
+    fakeConnection.prompt = async (sessionId, blocks, onRef, opts) => {
+      if (failNextPrompt) {
+        failNextPrompt = false
+        throw new Error('transient sign-in failure')
+      }
+      return origPrompt(sessionId, blocks, onRef, opts)
+    }
+    await sessions.prompt(agy.id, [
+      { type: 'text', text: 'first send then retry' },
+      { type: 'ref', ref: { kind: 'attachment', attachment: pasteAtt } },
+    ])
+    await waitIdle(agy.id)
+    const countBeforeRetry = sentPrompts.length
+    await sessions.retry(agy.id)
+    await waitIdle(agy.id)
+    expect(sentPrompts).toHaveLength(countBeforeRetry + 1)
+    const resentFrame = sentPrompts.at(-1)!.blocks as Array<{ type: string; text?: string }>
+    expect(Buffer.byteLength(JSON.stringify(resentFrame), 'utf8')).toBeLessThanOrEqual(
+      ANTIGRAVITY_PROMPT_WIRE_BYTES,
+    )
+    expect(resentFrame.some((b) => b.type === 'resource_link')).toBe(true)
   })
 })
