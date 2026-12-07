@@ -5,6 +5,7 @@ import {
   accountAgents,
   accountCardKey,
   accountKey,
+  expiredLimitsSignature,
   focusUnidentifiedAccounts,
   newestReadings,
   ownKey,
@@ -394,5 +395,28 @@ describe('plan-readings multi-host account identity and compact focus', () => {
     const filtered = accountAgents(hosts, readings, { hideGoogleClaudeGptLimits: true })
     expect(filtered[0]!.limits.map((l) => l.window)).toEqual(['seven_day_gemini_models'])
     expect(tightestAccountOf(filtered, NOW, null)?.limit.window).toBe('seven_day_gemini_models')
+
+    // Expired refresh signature computed from raw limits still fires when only the hidden Claude/GPT window expired.
+    const rawWithExpiredClaude = [
+      makeLimit({
+        window: 'seven_day_claude_and_gpt_models',
+        label: 'Weekly · Claude and GPT models',
+        usedPercent: 100,
+        state: 'reached',
+        observedAt: NOW - 2 * HOUR,
+        resetsAt: NOW - HOUR,
+      }),
+      makeLimit({
+        window: 'seven_day_gemini_models',
+        label: 'Weekly · Gemini Models',
+        usedPercent: 25,
+        state: 'ok',
+        observedAt: NOW - 2 * HOUR,
+        resetsAt: NOW + 2 * HOUR,
+      }),
+    ]
+    expect(expiredLimitsSignature(rawWithExpiredClaude, NOW)).toBe(
+      `seven_day_claude_and_gpt_models@${NOW - HOUR}`,
+    )
   })
 })

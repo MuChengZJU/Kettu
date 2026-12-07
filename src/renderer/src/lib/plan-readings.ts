@@ -134,6 +134,17 @@ export interface AccountAgent {
  * The agents of `hosts` by account: one signed in on several computers or agents once, the first
  * in order, with its newest reading in `readings`; an agent whose account cannot be told, as itself.
  */
+/**
+ * Stable signature of expired windows on raw (unfiltered) plan limits, used to deduplicate
+ * automatic limit refreshes so display-only filters never suppress background quota refreshes.
+ */
+export function expiredLimitsSignature(limits: readonly PlanLimit[], now: number): string {
+  return limits
+    .filter((l) => l.resetsAt !== null && l.resetsAt <= now && l.observedAt < l.resetsAt)
+    .map((l) => `${l.window}@${l.resetsAt}`)
+    .join(',')
+}
+
 export function accountAgents(
   hosts: readonly HostAgentList[],
   readings: ReadonlyMap<string, PlanReading>,
