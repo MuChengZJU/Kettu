@@ -39,6 +39,8 @@ export interface RedlineVerdict {
 
 const KETTU_SENSITIVE_FILES = new Set([
   'account.json',
+  'settings.json',
+  'approval-secrets.json',
   'ssh-vault.enc',
   'ssh-vault.json',
   'relay-key.json',

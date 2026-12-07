@@ -2,6 +2,8 @@ import type { McpConfigSource } from '@shared/mcp-discovery'
 // Pure validation and merging of settings.json and of the renderer's patches.
 
 import { isStartMode, START_MODE_CHARS, takesStartMode } from '@shared/agents'
+import { compileRules } from '../agent-host/approval/rule-parser'
+import { validateRuleSets } from '@shared/approval-rules'
 import { normalizeApprovalSettings } from '@shared/approval'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from '@shared/autofix'
 import { BROWSER_ENGINE_MODES, BROWSER_IDLE_DETACH_MODES } from '@shared/browser'
@@ -526,6 +528,16 @@ const SECTION_FIELDS = {
     allowAgentHandoff: isBoolean,
   },
   approval: {
+    rules: (value: unknown): string | null => {
+      const error = validateRuleSets(value)
+      if (error) return error
+      try {
+        compileRules(normalizeApprovalSettings({ rules: value }).rules)
+        return null
+      } catch (cause) {
+        return String(cause)
+      }
+    },
     enabled: isBoolean,
     forceManualAll: isBoolean,
     managedHarnesses: (value: unknown, path: string): string | null =>
@@ -1739,6 +1751,8 @@ export function mergeSettings(
     const changes = patch[section]
     if (changes) Object.assign(next[section], changes)
   }
+  if (patch.approval?.rules)
+    next.approval.rules = { ...current.approval.rules, ...patch.approval.rules }
   if (patch.notifications?.sounds) {
     next.notifications.sounds = {
       ...current.notifications.sounds,
@@ -2079,10 +2093,13 @@ export interface LoadedSettings {
  */
 export function parseSettingsFile(raw: unknown): LoadedSettings {
   const settings = structuredClone(DEFAULT_SETTINGS)
-  if (!isRecord(raw))
+  if (!isRecord(raw)) {
+    settings.approval.forceManualAll = true
     return { settings, problems: ['The file is not a JSON object'], readOnly: false }
+  }
   const version = raw.version
   if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+    settings.approval.forceManualAll = true
     return { settings, problems: ['"version" is missing or invalid'], readOnly: false }
   }
   const problems: string[] = []
@@ -2096,9 +2113,11 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
     const value = raw[section]
     if (value === undefined) continue
     if (!isRecord(value)) {
+      if (section === 'approval') settings.approval.forceManualAll = true
       problems.push(`"${section}" must be an object`)
       continue
     }
+    const problemCount = problems.length
     const fields: Record<string, Check> = SECTION_FIELDS[section]
     const target = settings[section] as Record<string, unknown>
     for (const [key, check] of Object.entries(fields)) {
@@ -2111,6 +2130,12 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
       const problem = check(value[key], `${section}.${key}`)
       if (problem) problems.push(problem)
       else target[key] = value[key]
+    }
+    if (section === 'approval') {
+      settings.approval =
+        problems.length > problemCount
+          ? normalizeApprovalSettings({ forceManualAll: true })
+          : normalizeApprovalSettings(settings.approval)
     }
   }
   const normalizedAppIcon = normalizeAppIcon(settings.appearance.appIcon)

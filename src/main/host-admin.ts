@@ -569,6 +569,9 @@ export class HostAdmin {
     switch (method) {
       case 'settings.get':
         return this.hostPart()
+      case 'approval.reloadPolicy':
+        await settings.reloadPolicy()
+        return this.hostPart()
       case 'settings.update': {
         const { patch } = fields(params)
         const record = fields(patch)

@@ -305,6 +305,7 @@ async function start(): Promise<void> {
     () => !!computerHold?.window,
   )
   const [settings, windowState, appState, themeFolder, themeSources, pluginThemes] = await loading
+  settings.watchPolicy(join(userDataPath, 'settings.json'))
   syncLoginItem(settings.get().general.openAtLogin)
   const start = startMode(
     process.platform,
@@ -1747,6 +1748,7 @@ async function start(): Promise<void> {
     },
     clearUpdateResume: () => clearUpdateResume(userDataPath),
     shutDown: async () => {
+      settings.stopWatchingPolicy()
       notificationSoundPlayer.dispose()
       browserTabsReporter.dispose()
       clockJump?.stop()

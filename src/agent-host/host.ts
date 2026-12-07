@@ -4031,10 +4031,13 @@ export class AgentHost {
   async updateSettings(next: HostSettings): Promise<void> {
     const previous = this.settings
     const previousHostName = this.localHostName()
-    this.settings = next
-    if (next.approval !== undefined) {
-      this.approvalEngine.updateSettings(normalizeApprovalSettings(next.approval))
+    if (
+      next.approval !== undefined &&
+      JSON.stringify(next.approval) !== JSON.stringify(previous.approval)
+    ) {
+      this.approvalEngine.updateSettings(next.approval)
     }
+    this.settings = next
     if (this.localHostName() !== previousHostName) {
       this.bots.hostNameChanged()
     }

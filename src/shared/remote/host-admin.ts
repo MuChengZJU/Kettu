@@ -646,6 +646,7 @@ export interface AccountAttachResult {
 export interface HostAdminContract {
   'settings.get': { params: undefined; result: HostSettingsPart }
   /** Refused unless every key it sets is the host's. */
+  'approval.reloadPolicy': { params: Record<string, never>; result: HostSettingsPart }
   'settings.update': { params: { patch: SettingsPatch }; result: HostSettingsPart }
   /** Adds an agent to a multi-agent harness, in a folder on the host or a new one. */
   'settings.addAgent': {
@@ -841,6 +842,7 @@ export type HostAdminResult<M extends HostAdminMethod> = HostAdminContract[M]['r
 
 const METHODS: Record<HostAdminMethod, true> = {
   'settings.get': true,
+  'approval.reloadPolicy': true,
   'settings.update': true,
   'settings.addAgent': true,
   'settings.renameAgent': true,

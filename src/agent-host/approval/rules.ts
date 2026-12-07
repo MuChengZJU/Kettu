@@ -4,13 +4,21 @@ import os from 'node:os'
 import {
   DEFAULT_APPROVAL_SETTINGS,
   normalizeApprovalSettings,
+  type RedlineCode,
   type ApprovalSettings,
 } from '@shared/approval'
+import { compileRules, coversEffects, matchesRestriction } from './rule-parser'
+import { READ_ONLY_TOOLS } from '@shared/approval-rules'
 import type { Platform } from '@shared/platform'
 import type { AgyAskRule } from '../acp/agy-auto-policy'
 import { commandSteps, unsafeArgvPrefix, unsafeCommand } from '../command-safety'
 import { SERVICE_NAME } from '../service-name'
-import { buildCanonicalPathFact, type ApprovalFacts, type ExtractedCommandFact } from './facts'
+import {
+  deepFreeze,
+  buildCanonicalPathFact,
+  type ApprovalFacts,
+  type ExtractedCommandFact,
+} from './facts'
 import {
   evaluateRedlines,
   isStrictlyInSafeTemp,
@@ -46,6 +54,7 @@ export interface RuleEvalContext {
 export type RuleEvaluation =
   | {
       readonly kind: 'hard_deny'
+      readonly redlineCode?: RedlineCode
       readonly ruleId: string
       readonly detail: string
       readonly policyVersion: number
@@ -83,24 +92,6 @@ export type RuleEvaluation =
       readonly policyVersion: number
     }
   | { readonly kind: 'no_match'; readonly policyVersion: number }
-
-const KETTU_SAFE_BUILTIN_TOOLS = new Set([
-  'tool_search',
-  'read_kettu_guide',
-  'read_artifact',
-  'list_artifacts',
-  'list_skills',
-  'read_skill',
-  'list_memories',
-  'read_memory',
-  'list_workflows',
-  'list_targets',
-  'list_agents',
-  'list_sessions',
-  'get_session',
-  'device_list',
-  'plan',
-])
 
 const READ_ONLY_COMMANDS = new Set([
   'ls',
@@ -182,7 +173,7 @@ function commandBase(word: string): string {
 function hasTrustedExecutableIdentity(word: string): boolean {
   const norm = word.replace(/\\/g, '/')
   if (!norm.includes('/')) return true
-  return TRUSTED_BIN_PREFIXES.some((prefix) => norm.startsWith(prefix))
+  return TRUSTED_BIN_PREFIXES.includes(norm.slice(0, norm.lastIndexOf('/') + 1))
 }
 
 function isReadOnlyGitStep(args: readonly string[]): boolean {
@@ -470,7 +461,19 @@ function matchesUserAllowedPrefixes(
   allowedPrefixes: readonly (readonly string[])[],
 ): boolean {
   if (step.length === 0 || !hasTrustedExecutableIdentity(step[0]!)) return false
-  return allowedPrefixes.some((prefix) => matchesPrefixWords(step, prefix))
+  const head = commandBase(step[0]!)
+  if (READ_ONLY_COMMANDS.has(head) && !isReadOnlyStep(step)) return false
+  return allowedPrefixes.some(
+    (prefix) =>
+      matchesPrefixWords(step, prefix) &&
+      step
+        .slice(prefix.length)
+        .every(
+          (arg) =>
+            /^[\w./-]+$/.test(arg) &&
+            (!arg.startsWith('-') || ['--run', '--verbose', '--quiet'].includes(arg)),
+        ),
+  )
 }
 
 function isSafeCommandFact(
@@ -622,10 +625,17 @@ function matchesAgyUserAskRules(
 export class RuleEngine {
   private settings: ApprovalSettings
   private compiledPrefixes: (readonly string[])[] = []
+  private compiledRules: ReturnType<typeof compileRules>
   private policyVersion = 1
 
   constructor(initial?: Partial<ApprovalSettings>) {
-    this.settings = normalizeApprovalSettings(initial ?? DEFAULT_APPROVAL_SETTINGS)
+    this.settings = deepFreeze(normalizeApprovalSettings(initial ?? DEFAULT_APPROVAL_SETTINGS))
+    try {
+      this.compiledRules = compileRules(this.settings.rules)
+    } catch {
+      this.settings = deepFreeze(normalizeApprovalSettings({ forceManualAll: true }))
+      this.compiledRules = compileRules(this.settings.rules)
+    }
     this.compiledPrefixes = this.compileAllowedPrefixes(this.settings.allowedCommandPrefixes)
   }
 
@@ -639,7 +649,16 @@ export class RuleEngine {
 
   /** Atomically swaps the in-memory rule snapshot and bumps policyVersion. */
   updateConfig(next: ApprovalSettings): number {
-    this.settings = normalizeApprovalSettings(next)
+    let compiled: ReturnType<typeof compileRules>
+    try {
+      compiled = compileRules(next.rules ?? DEFAULT_APPROVAL_SETTINGS.rules)
+    } catch (cause) {
+      throw new Error('Invalid approval rules; effective policy version ' + this.policyVersion, {
+        cause,
+      })
+    }
+    this.settings = deepFreeze(normalizeApprovalSettings(next))
+    this.compiledRules = compiled
     this.compiledPrefixes = this.compileAllowedPrefixes(this.settings.allowedCommandPrefixes)
     this.policyVersion += 1
     return this.policyVersion
@@ -648,7 +667,7 @@ export class RuleEngine {
   private compileAllowedPrefixes(prefixes: readonly string[]): (readonly string[])[] {
     const out: (readonly string[])[] = []
     for (const raw of prefixes) {
-      const steps = commandSteps(raw.trim(), 'posix')
+      const steps = commandSteps(raw.trim(), process.platform === 'win32' ? 'powershell' : 'posix')
       if (!steps || steps.length !== 1) continue
       const words = steps[0]!
       // Reject dangerous prefixes like `sh -c`, `rm`, `sudo`, etc.
@@ -660,7 +679,7 @@ export class RuleEngine {
 
   /** Evaluates a single ApprovalFacts snapshot against the strict 6-stage rule pipeline. */
   async evaluate(facts: ApprovalFacts, ctx: RuleEvalContext): Promise<RuleEvaluation> {
-    const policyVersion = this.policyVersion
+    const { settings, compiledRules, compiledPrefixes, policyVersion } = this
     const platform = ctx.safeTemp.platform ?? facts.platform
     const homeDir = ctx.safeTemp.homeDir ?? os.homedir()
     const safeTempCtx: SafeTempContext = {
@@ -671,12 +690,80 @@ export class RuleEngine {
     }
     const safeTempRoots = await resolveSafeTempRoots(safeTempCtx)
 
-    // Stage 1: Hard Deny
+    const redline = await evaluateRedlines(facts, safeTempCtx)
+
+    const protectedTargets = safeTempCtx.userDataPath
+      ? await Promise.all(
+          ['settings.json', 'approval-secrets.json'].map((name) =>
+            buildCanonicalPathFact(name, safeTempCtx.userDataPath!, platform, homeDir),
+          ),
+        )
+      : []
+    const pathKey = (value: string) => (platform === 'win32' ? value.toLowerCase() : value)
+    const protectedPath = (candidate: string | null, includeParents: boolean): boolean =>
+      candidate !== null &&
+      protectedTargets.some(
+        (target) =>
+          target.canonical !== null &&
+          (pathKey(target.canonical) === pathKey(candidate) ||
+            (includeParents && isStrictlyInsideDir(target.canonical, candidate, platform))),
+      )
+    let targetsPolicy = [...facts.paths.write, ...facts.paths.delete].some((p) =>
+      protectedPath(p.canonical, true),
+    )
+    if (!targetsPolicy && protectedTargets.length) {
+      for (const cmd of facts.commands) {
+        const steps = cmd.steps ?? (cmd.argv ? [cmd.argv] : [])
+        for (const step of steps) {
+          const includeParents = [
+            'rm',
+            'mv',
+            'rmdir',
+            'del',
+            'rename',
+            'remove-item',
+            'move-item',
+          ].includes(commandBase(step[0] ?? ''))
+          for (const operand of step.slice(1)) {
+            const value = operand.replace(/^--[\w-]+=/, '')
+            if (!value || value.startsWith('-')) continue
+            const fact = await buildCanonicalPathFact(value, cmd.cwd, platform, homeDir)
+            if (protectedPath(fact.canonical, includeParents)) {
+              targetsPolicy = true
+              break
+            }
+          }
+          if (targetsPolicy) break
+        }
+        if (targetsPolicy) break
+      }
+    }
+    if (targetsPolicy) {
+      return {
+        kind: 'hard_deny',
+        ruleId: 'host:approval_policy',
+        detail: 'Host approval policy is protected',
+        redlineCode: redline?.code ?? 'CRITICAL_CONFIG_OR_SYSTEM_TAMPER',
+        policyVersion,
+      }
+    }
+    const denied = compiledRules.deny.find((rule) => matchesRestriction(rule, facts))
+    if (denied)
+      return {
+        kind: 'hard_deny',
+        ruleId: 'rules:deny',
+        detail: denied.pattern,
+        redlineCode: redline?.code,
+        policyVersion,
+      }
+
+    // Preserve the redline in the audit record when a deny is stricter.
     if (ctx.hardDenyPatterns && ctx.hardDenyPatterns.length > 0) {
       for (const pattern of ctx.hardDenyPatterns) {
         if (matchesPattern(pattern, facts)) {
           return {
             kind: 'hard_deny',
+            redlineCode: redline?.code,
             ruleId: `hard_deny:${pattern}`,
             detail: `Matched hard deny pattern: ${pattern}`,
             policyVersion,
@@ -686,7 +773,6 @@ export class RuleEngine {
     }
 
     // Stage 2: L3 Hard Redlines -> manualOnce seal
-    const redline = await evaluateRedlines(facts, safeTempCtx)
     if (redline) {
       return {
         kind: 'l3_manual_once',
@@ -703,7 +789,15 @@ export class RuleEngine {
       facts.completeness === 'complete' &&
       facts.commands.length > 0 &&
       facts.commands.every((cmd) => isSafeCommandFact(cmd, []))
+    const knownRead =
+      facts.effectKind === 'read' ||
+      facts.effectKind === 'search' ||
+      (facts.mcp?.canonicalServer === SERVICE_NAME && READ_ONLY_TOOLS.has(facts.mcp.tool)) ||
+      facts.mcp?.unwrappedEffect === 'read'
     const isMutating =
+      (!knownRead && !isReadOnlyExec) ||
+      (facts.commands.length > 0 && !isReadOnlyExec) ||
+      facts.urls.length > 0 ||
       facts.effectKind === 'write' ||
       facts.effectKind === 'delete' ||
       facts.paths.write.length > 0 ||
@@ -740,7 +834,7 @@ export class RuleEngine {
     }
 
     // Stage 4: Forced Manual Confirmation Override
-    if (this.settings.forceManualAll) {
+    if (settings.forceManualAll) {
       return {
         kind: 'force_manual_override',
         ruleId: 'override:force_manual_all',
@@ -749,7 +843,16 @@ export class RuleEngine {
       }
     }
 
-    for (const pattern of this.settings.forceAskPatterns) {
+    const asked = compiledRules.ask.find((rule) => matchesRestriction(rule, facts))
+    if (asked)
+      return {
+        kind: 'force_manual_override',
+        ruleId: 'rules:ask',
+        detail: asked.pattern,
+        policyVersion,
+      }
+
+    for (const pattern of settings.forceAskPatterns) {
       if (matchesPattern(pattern, facts)) {
         return {
           kind: 'force_manual_override',
@@ -771,11 +874,55 @@ export class RuleEngine {
 
     // Stage 5: L1 Deterministic Allowlist (only when facts are complete)
     if (facts.completeness === 'complete') {
+      if (
+        coversEffects(
+          compiledRules.allow,
+          facts,
+          (p) =>
+            isInsideWorkspaceOrAllowed(
+              p,
+              safeTempCtx.cwd ?? null,
+              ctx.ceiling.additionalDirectories,
+              safeTempRoots,
+              safeTempCtx,
+              platform,
+            ),
+          hasTrustedExecutableIdentity,
+        )
+      ) {
+        return {
+          kind: 'l1_allow',
+          ruleId: 'rules:allow',
+          summaryNote: 'Declarative allow rule',
+          policyVersion,
+        }
+      }
+      const hasExternalTarget = facts.urls.length > 0
+      // Other L1 rules cover only filesystem, command and fixed read-only tool effects.
+      if (
+        hasExternalTarget &&
+        (facts.commands.length ||
+          facts.paths.read.length ||
+          facts.paths.write.length ||
+          facts.paths.delete.length ||
+          facts.mcp)
+      ) {
+        return {
+          kind: 'force_manual_override',
+          ruleId: 'rules:mixed_network_effect',
+          detail: 'Mixed network and tool effects',
+          policyVersion,
+        }
+      }
       // 5a. Kettu built-in safe tools
       if (
-        KETTU_SAFE_BUILTIN_TOOLS.has(facts.rawToolName) ||
-        (facts.mcp?.canonicalServer === SERVICE_NAME &&
-          KETTU_SAFE_BUILTIN_TOOLS.has(facts.mcp.tool))
+        facts.commands.length === 0 &&
+        facts.paths.write.length === 0 &&
+        facts.paths.delete.length === 0 &&
+        facts.urls.length === 0 &&
+        (facts.mcp
+          ? facts.mcp.canonicalServer === SERVICE_NAME && READ_ONLY_TOOLS.has(facts.mcp.tool)
+          : READ_ONLY_TOOLS.has(facts.rawToolName))
       ) {
         return {
           kind: 'l1_allow',
@@ -788,6 +935,8 @@ export class RuleEngine {
       // 5b. Cross-directory safe read & search (already passed L3 credential checks)
       if (
         (facts.effectKind === 'read' || facts.effectKind === 'search') &&
+        !facts.mcp &&
+        facts.urls.length === 0 &&
         facts.paths.write.length === 0 &&
         facts.paths.delete.length === 0 &&
         facts.commands.length === 0
@@ -804,7 +953,7 @@ export class RuleEngine {
       // Known write/execute wrappers are ALWAYS checked by their unwrapped effect; `readOnlyHint`
       // can never downgrade a known write/execute wrapper or non-read effect, and empty-facts
       // fallback is intentionally disallowed.
-      if (facts.mcp && isTrustedMcp(facts, this.settings.trustedMcpServers)) {
+      if (facts.mcp && isTrustedMcp(facts, settings.trustedMcpServers)) {
         if (facts.mcp.unwrappedEffect === 'write') {
           const allWritesSafe =
             facts.paths.write.length > 0 &&
@@ -813,7 +962,7 @@ export class RuleEngine {
                 p.canonical !== null &&
                 isInsideWorkspaceOrAllowed(
                   p.canonical,
-                  facts.cwd,
+                  safeTempCtx.cwd ?? null,
                   ctx.ceiling.additionalDirectories,
                   safeTempRoots,
                   safeTempCtx,
@@ -821,9 +970,14 @@ export class RuleEngine {
                 ),
             )
           const allVerifySafe = facts.commands.every((cmd) =>
-            isSafeCommandFact(cmd, this.compiledPrefixes),
+            isSafeCommandFact(cmd, compiledPrefixes),
           )
-          if (allWritesSafe && allVerifySafe) {
+          if (
+            allWritesSafe &&
+            allVerifySafe &&
+            facts.paths.delete.length === 0 &&
+            facts.urls.length === 0
+          ) {
             return {
               kind: 'l1_allow',
               ruleId: `l1:trusted_mcp_write:${facts.mcp.canonicalServer}`,
@@ -834,8 +988,13 @@ export class RuleEngine {
         } else if (facts.mcp.unwrappedEffect === 'execute') {
           const allCmdsSafe =
             facts.commands.length > 0 &&
-            facts.commands.every((cmd) => isSafeCommandFact(cmd, this.compiledPrefixes))
-          if (allCmdsSafe) {
+            facts.commands.every((cmd) => isSafeCommandFact(cmd, compiledPrefixes))
+          if (
+            allCmdsSafe &&
+            facts.paths.delete.length === 0 &&
+            facts.paths.write.length === 0 &&
+            facts.urls.length === 0
+          ) {
             return {
               kind: 'l1_allow',
               ruleId: `l1:trusted_mcp_exec:${facts.mcp.canonicalServer}`,
@@ -844,14 +1003,14 @@ export class RuleEngine {
             }
           }
         } else if (
-          facts.mcp.unwrappedEffect === 'read' ||
-          (facts.mcp.hints?.readOnlyHint === true &&
-            facts.effectKind !== 'write' &&
-            facts.effectKind !== 'delete' &&
-            facts.effectKind !== 'execute' &&
-            facts.paths.write.length === 0 &&
-            facts.paths.delete.length === 0 &&
-            facts.commands.length === 0)
+          (facts.mcp.unwrappedEffect === 'read' || facts.mcp.hints?.readOnlyHint === true) &&
+          facts.urls.length === 0 &&
+          facts.effectKind !== 'write' &&
+          facts.effectKind !== 'delete' &&
+          facts.effectKind !== 'execute' &&
+          facts.paths.write.length === 0 &&
+          facts.paths.delete.length === 0 &&
+          facts.commands.length === 0
         ) {
           return {
             kind: 'l1_allow',
@@ -865,11 +1024,12 @@ export class RuleEngine {
       // 5d. Safe read-only commands & user-whitelisted command prefixes
       if (
         facts.effectKind === 'execute' &&
+        !facts.mcp &&
         facts.commands.length > 0 &&
         facts.paths.write.length === 0 &&
         facts.paths.delete.length === 0
       ) {
-        if (facts.commands.every((cmd) => isSafeCommandFact(cmd, this.compiledPrefixes))) {
+        if (facts.commands.every((cmd) => isSafeCommandFact(cmd, compiledPrefixes))) {
           return {
             kind: 'l1_allow',
             ruleId: 'l1:safe_command',
@@ -899,6 +1059,7 @@ export class RuleEngine {
       // 5e. Safe temporary directory reads, writes, and local deletions
       if (
         (facts.effectKind === 'write' || facts.effectKind === 'delete') &&
+        !facts.mcp &&
         facts.commands.length === 0
       ) {
         const targetPaths = [...facts.paths.write, ...facts.paths.delete]
@@ -919,6 +1080,14 @@ export class RuleEngine {
       }
     }
 
+    if (facts.commands.length && (facts.paths.write.length || facts.paths.delete.length)) {
+      return {
+        kind: 'force_manual_override',
+        ruleId: 'rules:mixed_effect',
+        detail: 'Uncovered command and file effects',
+        policyVersion,
+      }
+    }
     // Stage 6: Surviving Scoped / Adapter Candidate
     if (ctx.ceiling.scopeActive && ctx.ceiling.withinScope && ctx.allowOnceOptionId) {
       return {

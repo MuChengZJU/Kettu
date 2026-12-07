@@ -9,7 +9,7 @@ import {
 import type { DeviceAccessAnswer, DeviceAccessDecision } from '@shared/device-agent'
 import type { ApprovalAuditLog } from './approval/audit'
 import { summarizeApprovalTarget, type ApprovalEngine } from './approval/engine'
-import type { ApprovalFacts } from './approval/facts'
+import { deepFreeze, type ApprovalFacts } from './approval/facts'
 import type {
   GenUiAnswer,
   GenUiCreateRequest,
@@ -1226,6 +1226,7 @@ interface PendingRequest {
   auditId: string | null
   /** Immutable approval facts captured at protocol decode time (if any). */
   facts: ApprovalFacts | null
+  canSettle?: () => boolean
   answer(answer: PermissionAnswer): void
 }
 
@@ -21552,13 +21553,34 @@ export class SessionManager {
       policyVersion: number
     } | null = null
 
-    if (
-      !isInteractive &&
-      this.deps.approvalEngine &&
-      request.facts &&
-      this.isApprovalManaged(live.record.agentId)
-    ) {
+    let canSettle: (() => boolean) | undefined
+    if (!isInteractive && this.deps.approvalEngine && this.isApprovalManaged(live.record.agentId)) {
       const rootLive = this.rootLiveOf(live)
+      // Preserve the managed boundary even when an adapter failed to decode its payload.
+      if (!request.facts) {
+        request = {
+          ...request,
+          facts: deepFreeze<ApprovalFacts>({
+            factsVersion: 1,
+            harness: harnessOf(live.record.agentId),
+            agentId: live.record.agentId,
+            sessionId: live.id,
+            rootSessionId: rootLive.id,
+            origin: live.record.origin,
+            isSubagent: live.record.origin === 'subagent',
+            toolCallId: request.toolCallId,
+            rawToolName: preAsked?.kind === 'tool' ? preAsked.title : 'unknown',
+            effectKind: 'other',
+            cwd: workDir(live.record),
+            platform: this.deps.platform,
+            commands: [],
+            paths: { read: [], write: [], delete: [] },
+            urls: [],
+            mcp: null,
+            completeness: 'unparseable',
+          }),
+        }
+      }
       const effectiveMode = this.effectiveCeilingMode(live, rootLive)
       const startedModeHold = this.hasReadOnlyStartedModeHold(live, rootLive)
       const scopeActive =
@@ -21582,7 +21604,7 @@ export class SessionManager {
         hostId: this.deps.hostId ?? 'local',
         interactive: false,
         headless: this.autoFixSessions.has(live.id),
-        facts: request.facts,
+        facts: request.facts!,
         options: request.options,
         ceiling: {
           mode: effectiveMode,
@@ -21599,7 +21621,24 @@ export class SessionManager {
         ...(request.adapterCandidate ? { adapterCandidate: request.adapterCandidate } : {}),
         ...(request.agyUserAskRules ? { agyUserAskRules: request.agyUserAskRules } : {}),
       })
+      canSettle = () =>
+        evaluation.kind !== 'passthrough_interactive' &&
+        !signal.aborted &&
+        !live.closing &&
+        !live.turn?.cancelRequested &&
+        evaluation.policyVersion === this.deps.approvalEngine?.getPolicyVersion() &&
+        effectiveMode === this.effectiveCeilingMode(live, this.rootLiveOf(live)) &&
+        startedModeHold === this.hasReadOnlyStartedModeHold(live, this.rootLiveOf(live)) &&
+        scopeActive ===
+          (live.routineScope !== null &&
+            (live.record.origin !== 'routine' || !live.routineTurnEnded)) &&
+        taskStepActive ===
+          (live.record.origin === 'task' && Boolean(this.deps.task?.current?.working(live.id))) &&
+        (!scopeActive ||
+          scopeAllowed === (this.routineAnswer(live, live.routineScope!, request) !== null)) &&
+        (!taskStepActive || scopeAllowed === (this.stepAnswer(live, request) !== null))
       if (evaluation.kind === 'auto_allow') {
+        if (!canSettle()) return 'cancelled'
         this.emit(live, [
           {
             op: 'entry.update',
@@ -21874,9 +21913,16 @@ export class SessionManager {
         redlineCode,
         auditId: pendingAuditId,
         facts: request.facts ?? null,
+        canSettle,
         answer: (answer) => {
           signal.removeEventListener('abort', onAbort)
-          resolve(answer)
+          const selected =
+            typeof answer === 'object' && 'optionId' in answer
+              ? options.find((o) => o.id === answer.optionId)
+              : null
+          resolve(
+            selected?.kind.startsWith('allow') && canSettle && !canSettle() ? 'cancelled' : answer,
+          )
         },
       }
       if (signal.aborted) {
@@ -22217,12 +22263,15 @@ export class SessionManager {
 
   /** Insertion Point 2: Unified settlement guard enforcing manualOnce seal and actor boundaries. */
   private verifyPendingAnswer(
-    pending: Pick<PendingRequest, 'manualOnce' | 'allowBatchAutoResolve' | 'allowedActors'>,
+    pending: Pick<
+      PendingRequest,
+      'manualOnce' | 'allowBatchAutoResolve' | 'allowedActors' | 'canSettle'
+    >,
     actor: ApprovalAnswerActor,
     option: PermissionOption,
   ): void {
     const isAllow = option.kind === 'allow_once' || option.kind === 'allow_always'
-    if (isAllow && !pending.allowedActors.includes(actor)) {
+    if (isAllow && (!pending.allowedActors.includes(actor) || pending.canSettle?.() === false)) {
       throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
     }
     if (
@@ -22905,7 +22954,8 @@ export class SessionManager {
     batchActor: 'batch_full_access' | 'batch_session_gate' = 'batch_full_access',
   ): PermissionOption | null {
     if (this.deps.approvalAudit && !this.deps.approvalAudit.isHealthy()) return null
-    if (pending.manualOnce || !pending.allowBatchAutoResolve) return null
+    if (pending.manualOnce || !pending.allowBatchAutoResolve || pending.canSettle?.() === false)
+      return null
     if (!pending.allowedActors.includes(batchActor)) return null
     if (pending.questions || pending.plan || pending.elicitation || pending.nonBlocking) {
       return null

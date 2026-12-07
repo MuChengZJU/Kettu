@@ -23,6 +23,7 @@ describe('approval settings normalization', () => {
       explanationTemplate: '{reason} ({target})',
     })
     expect(normalized).toEqual({
+      rules: { allow: [], deny: [], ask: [] },
       enabled: false,
       forceManualAll: true,
       managedHarnesses: ['pi', 'deepseek'],

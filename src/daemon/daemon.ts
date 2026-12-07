@@ -418,6 +418,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     await chmod(options.controlSocket, 0o600)
     identity = await loadHostKey(options.dataPath, (message) => log.warn(message))
     settings = await SettingsStore.load(options.dataPath)
+    settings.watchPolicy(path.join(options.dataPath, 'settings.json'))
     // A container publishes a port chosen before it starts, which a random one cannot be.
     const wantedPort = options.env[DIRECT_PORT_ENV]?.trim()
     if (wantedPort) {
@@ -923,6 +924,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         relayToken?.stop()
         account?.stop()
         await running.stop()
+        settings.stopWatchingPolicy()
         await Promise.all([settings.flush(), marketKeys.flush(), sshAudit.flush()])
         // Held until now, so a daemon that starts meanwhile cannot run hosts beside these.
         await release(server, options.controlSocket)

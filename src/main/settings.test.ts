@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   hostSettingsPart,
   readOnlyHostKeys,
@@ -43,6 +43,31 @@ afterEach(async () => {
 const save = (value: unknown): Promise<void> =>
   writeFile(join(dir, 'settings.json'), typeof value === 'string' ? value : JSON.stringify(value))
 
+describe('approval policy reload', () => {
+  it('applies an external change, retains the snapshot on invalid replacement, and merges later edits', async () => {
+    const store = await SettingsStore.load(dir)
+    store.watchPolicy(join(dir, 'settings.json'))
+    try {
+      await save({ version: 1, approval: { rules: { deny: ['Command(git push)'] } } })
+      await vi.waitFor(() => expect(store.get().approval.rules.deny).toEqual(['Command(git push)']))
+      const before = store.get()
+      await save({ version: 1, approval: { rules: { allow: ['Bash(*)'] } } })
+      await expect(store.reloadPolicy()).rejects.toThrow()
+      expect(store.get()).toBe(before)
+      store.update({ approval: { rules: { ask: ['Write(src/*)'] } } })
+      await store.flush()
+      await store.reloadPolicy()
+      expect(store.get().approval.rules).toEqual({
+        allow: [],
+        ask: ['Write(src/*)'],
+        deny: ['Command(git push)'],
+      })
+    } finally {
+      store.stopWatchingPolicy()
+    }
+  })
+})
+
 describe('the first start record on load', () => {
   it('leaves a host without a settings file to run its first start', async () => {
     const store = await SettingsStore.load(dir)
@@ -59,6 +84,7 @@ describe('the first start record on load', () => {
     await save('{ not json')
     const store = await SettingsStore.load(dir)
     expect(store.get().initialSetup.done).toBe(true)
+    expect(store.get().approval.forceManualAll).toBe(true)
   })
 
   it('keeps a record that says the first start has not run', async () => {

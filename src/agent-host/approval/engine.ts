@@ -258,7 +258,7 @@ export class ApprovalEngine {
         redactedTarget: target,
         decisionSource: 'hard_deny',
         ruleId: verdict.ruleId,
-        redlineCode: null,
+        redlineCode: verdict.redlineCode ?? null,
         manualOnce: true,
         actor: 'engine',
         deviceId: null,

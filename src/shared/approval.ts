@@ -2,6 +2,8 @@
 
 import { HARNESS_IDS, type HarnessId } from '@shared/agents'
 
+import { validateRuleSets, type ApprovalRuleSets } from './approval-rules'
+
 export type SessionOrigin = 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work'
 
 export type ApprovalAnswerActor =
@@ -28,6 +30,7 @@ export type RedlineCode =
   | 'INCOMPLETE_OR_OPAQUE_EXECUTION'
 
 export interface ApprovalSettings {
+  rules: ApprovalRuleSets
   /** Master switch for the unified approval interceptor (default true). */
   enabled: boolean
   /** Global emergency override forcing manual confirmation for all tool calls (default false). */
@@ -54,6 +57,7 @@ export interface WelcomeApprovalInfo {
 export const MANAGED_APPROVAL_HARNESSES: readonly HarnessId[] = ['pi', 'antigravity', 'deepseek']
 
 export const DEFAULT_APPROVAL_SETTINGS: ApprovalSettings = {
+  rules: { allow: [], deny: [], ask: [] },
   enabled: true,
   forceManualAll: false,
   managedHarnesses: ['pi', 'antigravity', 'deepseek'],
@@ -106,16 +110,29 @@ export function normalizeApprovalSettings(raw: unknown): ApprovalSettings {
   if (!isRecord(raw)) {
     return {
       ...DEFAULT_APPROVAL_SETTINGS,
+      rules: { allow: [], deny: [], ask: [] },
       managedHarnesses: [...DEFAULT_APPROVAL_SETTINGS.managedHarnesses],
       trustedMcpServers: [...DEFAULT_APPROVAL_SETTINGS.trustedMcpServers],
       allowedCommandPrefixes: [...DEFAULT_APPROVAL_SETTINGS.allowedCommandPrefixes],
       forceAskPatterns: [...DEFAULT_APPROVAL_SETTINGS.forceAskPatterns],
     }
   }
+  const ruleError = raw.rules !== undefined && validateRuleSets(raw.rules)
+  const rules = !ruleError && isRecord(raw.rules) ? raw.rules : {}
   return {
-    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_APPROVAL_SETTINGS.enabled,
-    forceManualAll:
-      typeof raw.forceManualAll === 'boolean'
+    rules: {
+      allow: normalizeStringList(rules.allow, []),
+      deny: normalizeStringList(rules.deny, []),
+      ask: normalizeStringList(rules.ask, []),
+    },
+    enabled: ruleError
+      ? true
+      : typeof raw.enabled === 'boolean'
+        ? raw.enabled
+        : DEFAULT_APPROVAL_SETTINGS.enabled,
+    forceManualAll: ruleError
+      ? true
+      : typeof raw.forceManualAll === 'boolean'
         ? raw.forceManualAll
         : DEFAULT_APPROVAL_SETTINGS.forceManualAll,
     managedHarnesses: normalizeHarnesses(
@@ -150,5 +167,6 @@ export function mergeApprovalSettings(
   return normalizeApprovalSettings({
     ...base,
     ...patch,
+    rules: { ...base.rules, ...patch.rules },
   })
 }
