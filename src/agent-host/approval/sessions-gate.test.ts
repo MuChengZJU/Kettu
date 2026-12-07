@@ -20,6 +20,7 @@ import type { ScratchFolders } from '../scratch'
 import { SessionManager, type SessionEvents } from '../sessions'
 import { returnedFile, sessionsFile } from '../storage'
 import { ApprovalAuditLog } from './audit'
+import { DecisionCoordinator } from './decision-coordinator'
 import { ApprovalEngine } from './engine'
 import { buildApprovalFacts } from './facts'
 
@@ -50,7 +51,7 @@ describe('SessionManager unified approval gates', () => {
     await rm(tmpDir, { recursive: true, force: true })
   })
 
-  function createHarness() {
+  function createHarness(coordinator?: DecisionCoordinator) {
     let target: SessionTarget | null = null
     const summaries: SessionSummary[] = []
     let endTurn!: () => void
@@ -58,7 +59,7 @@ describe('SessionManager unified approval gates', () => {
       endTurn = resolve
     })
     const audit = new ApprovalAuditLog({ dirPath: auditDir })
-    const engine = new ApprovalEngine({ settings: DEFAULT_APPROVAL_SETTINGS, audit })
+    const engine = new ApprovalEngine({ settings: DEFAULT_APPROVAL_SETTINGS, audit, coordinator })
     const connection = {
       isClosed: false,
       closed: new Promise<void>(() => {}),
@@ -262,6 +263,94 @@ describe('SessionManager unified approval gates', () => {
     ).toBe(true)
     endTurn()
   })
+
+  it.each([true, false])(
+    'correlates asynchronous shadow scoring with a manual answer (answer first: %s)',
+    async (answerFirst) => {
+      let finish!: (result: unknown) => void
+      const response = new Promise<unknown>((resolve) => {
+        finish = resolve
+      })
+      const coordinator = new DecisionCoordinator(
+        () => ({ byId: {}, version: 1 }),
+        () => response,
+      )
+      const { sessions, audit, getTarget, engine, endTurn } = createHarness(coordinator)
+      engine.updateSettings({
+        ...DEFAULT_APPROVAL_SETTINGS,
+        smart: {
+          ...DEFAULT_APPROVAL_SETTINGS.smart,
+          tier1: {
+            ...DEFAULT_APPROVAL_SETTINGS.smart.tier1,
+            enabled: true,
+            protocol: 'openai_chat',
+          },
+        },
+      })
+      await sessions.load()
+      const created = await sessions.create({
+        agentId: 'pi',
+        projectPath: projectDir,
+        prompt: [{ type: 'text', text: 'test' }],
+      })
+      await vi.waitFor(() => expect(getTarget()).not.toBeNull())
+      const facts = await buildApprovalFacts({
+        harness: 'pi',
+        agentId: 'pi',
+        origin: 'user',
+        sessionId: 'upstream-id',
+        toolCallId: 'shadow-call',
+        rawToolName: 'bash',
+        effectKind: 'execute',
+        cwd: projectDir,
+        commands: ['npm publish'],
+      })
+      const answer = getTarget()!.requestPermission(
+        { ...makeToolRequest('shadow-tool', 'npm publish', 'execute'), facts },
+        new AbortController().signal,
+      )
+      const entry = async () =>
+        (await sessions.snapshot(created.id)).entries.find((e) => e.id === 'shadow-tool') as
+          ToolEntry | undefined
+      await vi.waitFor(async () => expect((await entry())?.permission?.requestId).toBeTruthy())
+      const requestId = (await entry())!.permission!.requestId
+      const respond = () => sessions.respond(created.id, requestId, { optionId: 'reject-once' })
+      if (answerFirst) await respond()
+      finish({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                decision: 'allow',
+                confidence: 0.99,
+                injection_risk: 0,
+                reason: 'test',
+              }),
+            },
+          },
+        ],
+      })
+      if (!answerFirst) {
+        await vi.waitFor(async () =>
+          expect((await entry())?.permission?.shadowHint?.verdict).toBe('allow'),
+        )
+        await respond()
+      }
+      await expect(answer).resolves.toEqual({ optionId: 'reject-once' })
+      await vi.waitFor(async () => {
+        const events = (await audit.readRecent(20)).filter(
+          (e) => e.sessionId === created.id && e.requestId === requestId,
+        )
+        expect(events.map((e) => e.stage)).toEqual(
+          expect.arrayContaining(['shadow_scored', 'manual_denied']),
+        )
+        expect(new Set(events.map((e) => e.hostId)).size).toBe(1)
+      })
+      expect((await entry())?.permission).toBeNull()
+      endTurn()
+    },
+  )
 
   it('auto-denies L3 redlines immediately in headless AutoFix sessions without hanging', async () => {
     const { sessions, audit, getTarget, endTurn, summaries } = createHarness()

@@ -1,3 +1,4 @@
+import { DecisionCoordinator } from './approval/decision-coordinator'
 import type { ApprovalSecretsPush } from '@shared/approval-provider'
 import { randomUUID as mcpId } from 'node:crypto'
 import { githubReferenceOf } from '@shared/git'
@@ -1116,6 +1117,7 @@ export class AgentHost {
     this.approvalEngine = new ApprovalEngine({
       settings: normalizeApprovalSettings(options.settings.approval),
       audit: this.approvalAudit,
+      coordinator: new DecisionCoordinator(() => this.approvalSecrets),
     })
     this.env = new EnvironmentService({
       platform,
@@ -2346,6 +2348,9 @@ export class AgentHost {
     this.sessions = new SessionManager({
       platform,
       userDataPath: options.userDataPath,
+      approvalHostId: createHash('sha256')
+        .update(JSON.stringify([os.hostname(), options.userDataPath]))
+        .digest('hex'),
       approvalEngine: this.approvalEngine,
       approvalAudit: this.approvalAudit,
       agents: this.agents,
@@ -4836,7 +4841,10 @@ export class AgentHost {
 
   /** Replaces Managed SSH secret material in memory (never written by agent-host or sent to clients). */
   setApprovalSecrets(secrets: ApprovalSecretsPush): void {
-    if (secrets.version > this.approvalSecrets.version) this.approvalSecrets = secrets
+    if (secrets.version > this.approvalSecrets.version) {
+      this.approvalSecrets = secrets
+      this.approvalEngine.updateSettings(this.approvalEngine.getSettings())
+    }
   }
 
   setSshSecrets(secrets: SshSecretsPush): void {
@@ -6631,6 +6639,7 @@ export class AgentHost {
 
   /** Stops every agent with the documented sequence, flushes the state files, then reports. */
   shutdown(): Promise<void> {
+    this.approvalEngine.coordinator.reset()
     if (this.activityTimer) {
       clearTimeout(this.activityTimer)
       this.activityTimer = null
@@ -6819,6 +6828,7 @@ export class AgentHost {
     const { agents, sessions, projects, artifacts, routines, memory } = this
     return {
       'agents.list': () => agents.list(),
+      'approval.testProvider': ({ configId }) => this.approvalEngine.testProvider(configId),
       'approval.listSessionGrants': () => this.approvalEngine.grants.list(),
       'approval.revokeSessionGrant': ({ grantId }) => this.approvalEngine.grants.revoke(grantId),
       'approval.revokeSessionGrants': ({ sessionId }) =>

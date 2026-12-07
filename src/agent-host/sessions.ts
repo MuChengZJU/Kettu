@@ -1,11 +1,7 @@
 // Live sessions: the authoritative thread state, prompts, permissions, cancellation, the
 // session lifecycle, sub-sessions, and the session index.
 
-import {
-  normalizeApprovalSettings,
-  type ApprovalAnswerActor,
-  type RedlineCode,
-} from '@shared/approval'
+import { type ApprovalAnswerActor, type RedlineCode } from '@shared/approval'
 import type { DeviceAccessAnswer, DeviceAccessDecision } from '@shared/device-agent'
 import type { ApprovalAuditLog } from './approval/audit'
 import { summarizeApprovalTarget, type ApprovalEngine } from './approval/engine'
@@ -907,6 +903,7 @@ export interface SessionManagerDeps {
   /** User data directory root, used to protect Kettu's own credential files in redline checks. */
   userDataPath?: string
   /** Unified approval interceptor engine (optional for lightweight unit tests). */
+  approvalHostId?: string
   approvalEngine?: ApprovalEngine
   /** Append-only JSONL approval audit log. */
   approvalAudit?: ApprovalAuditLog
@@ -1229,6 +1226,7 @@ interface PendingRequest {
   auditId: string | null
   /** Immutable approval facts captured at protocol decode time (if any). */
   facts: ApprovalFacts | null
+  hintShown?: boolean
   fineGrant?: { candidate: GrantCandidate; onceId: string }
   canSettle?: () => boolean
   answer(answer: PermissionAnswer): void
@@ -9019,7 +9017,7 @@ export class SessionManager {
 
   private isApprovalManaged(agentId: AgentId): boolean {
     if (!this.deps.approvalEngine) return false
-    const approval = normalizeApprovalSettings(this.deps.settings().approval)
+    const approval = this.deps.approvalEngine.getSettings()
     return approval.enabled && approval.managedHarnesses.includes(harnessOf(agentId))
   }
 
@@ -21557,6 +21555,7 @@ export class SessionManager {
       policyVersion: number
     } | null = null
 
+    let shadow: (() => Promise<import('@shared/approval-provider').ShadowHint | null>) | undefined
     let grant: GrantCandidate | null = null
     let canSettle: (() => boolean) | undefined
     if (!isInteractive && this.deps.approvalEngine && this.isApprovalManaged(live.record.agentId)) {
@@ -21586,35 +21585,52 @@ export class SessionManager {
           }),
         }
       }
+      request = {
+        ...request,
+        facts: deepFreeze({
+          ...request.facts!,
+          sessionId: live.id,
+          rootSessionId: rootLive.id,
+          origin: live.record.origin,
+          isSubagent: live.record.origin === 'subagent',
+          agentId: live.record.agentId,
+          harness: harnessOf(live.record.agentId),
+        }),
+      }
       const effectiveMode = this.effectiveCeilingMode(live, rootLive)
       const startedModeHold = this.hasReadOnlyStartedModeHold(live, rootLive)
-      const scopeActive =
-        live.routineScope !== null && (live.record.origin !== 'routine' || !live.routineTurnEnded)
-      const taskStepActive =
-        live.record.origin === 'task' && Boolean(this.deps.task?.current?.working(live.id))
-      const anyScopeActive = scopeActive || taskStepActive
-      const scopeAllowed = scopeActive
-        ? this.routineAnswer(live, live.routineScope!, request) !== null
-        : taskStepActive
-          ? this.stepAnswer(live, request) !== null
-          : true
-      const scopeBy: 'routine' | 'task' | 'bot' =
-        live.record.origin === 'bot_work' || live.record.origin === 'bot_main' || live.botTurn
-          ? 'bot'
-          : live.record.origin === 'task'
-            ? 'task'
-            : 'routine'
+      const chain = this.approvalChain(live)
+      const scopeFor = (node: Live) => {
+        const routine =
+          node.routineScope !== null && (node.record.origin !== 'routine' || !node.routineTurnEnded)
+        const task =
+          node.record.origin === 'task' && Boolean(this.deps.task?.current?.working(node.id))
+        const within =
+          (!routine || this.routineAnswer(node, node.routineScope!, request) !== null) &&
+          (!task || this.stepAnswer(node, request) !== null)
+        return { routine, task, within }
+      }
+      const workspaceKey = (node: Live) =>
+        JSON.stringify(sessionWorkspace(node.record, this.deps.platform))
+      const workspaces = chain.map(workspaceKey)
+      const scopes = chain.map(scopeFor)
+      const anyScopeActive = scopes.some((s) => s.routine || s.task)
+      const scopeAllowed = scopes.every((s) => s.within)
+      const scopeBy = chain.some((node) => node.record.bot || node.botTurn)
+        ? 'bot'
+        : scopes.some((s) => s.task)
+          ? 'task'
+          : 'routine'
       const engine = this.deps.approvalEngine
       const policyVersion = engine.getPolicyVersion()
-      const revision = engine.grants.revision
-      const chain = this.approvalChain(live)
+      const grantCurrent = engine.grants.settlementGuard(chain.map((node) => node.id))
       const directories = sessionWorkspace(live.record, this.deps.platform).extraRoots
       if (!isInteractive && !request.nonBlocking && chain.at(-1)?.record.origin !== 'subagent') {
         grant = await deriveGrant(
           request.facts!,
           {
             sessionId: live.id,
-            hostId: this.deps.hostId ?? 'local',
+            hostId: this.deps.approvalHostId ?? this.deps.hostId ?? 'local',
             origin: live.record.origin,
             botId: live.record.bot?.botId ?? null,
             ancestors: chain.slice(1).map((parent) => parent.id),
@@ -21627,7 +21643,7 @@ export class SessionManager {
       if (policyVersion !== engine.getPolicyVersion() || signal.aborted) return 'cancelled'
       const evaluation = await this.deps.approvalEngine.evaluate({
         requestId,
-        hostId: this.deps.hostId ?? 'local',
+        hostId: this.deps.approvalHostId ?? this.deps.hostId ?? 'local',
         interactive: false,
         sessionGrant: () => grant !== null && engine.grants.match(grant),
         headless: this.autoFixSessions.has(live.id),
@@ -21651,21 +21667,24 @@ export class SessionManager {
       })
       canSettle = () =>
         evaluation.kind !== 'passthrough_interactive' &&
-        revision === engine.grants.revision &&
+        grantCurrent() &&
         !signal.aborted &&
         !live.closing &&
         !live.turn?.cancelRequested &&
         evaluation.policyVersion === this.deps.approvalEngine?.getPolicyVersion() &&
         effectiveMode === this.effectiveCeilingMode(live, this.rootLiveOf(live)) &&
         startedModeHold === this.hasReadOnlyStartedModeHold(live, this.rootLiveOf(live)) &&
-        scopeActive ===
-          (live.routineScope !== null &&
-            (live.record.origin !== 'routine' || !live.routineTurnEnded)) &&
-        taskStepActive ===
-          (live.record.origin === 'task' && Boolean(this.deps.task?.current?.working(live.id))) &&
-        (!scopeActive ||
-          scopeAllowed === (this.routineAnswer(live, live.routineScope!, request) !== null)) &&
-        (!taskStepActive || scopeAllowed === (this.stepAnswer(live, request) !== null))
+        this.approvalChain(live).length === chain.length &&
+        chain.every((node, i) => {
+          const now = scopeFor(node)
+          return (
+            workspaceKey(node) === workspaces[i] &&
+            !node.closing &&
+            now.routine === scopes[i]!.routine &&
+            now.task === scopes[i]!.task &&
+            now.within === scopes[i]!.within
+          )
+        })
       if (evaluation.kind === 'auto_allow') {
         if (!canSettle()) return 'cancelled'
         this.emit(live, [
@@ -21710,6 +21729,7 @@ export class SessionManager {
       }
       if (evaluation.kind === 'ask_user') {
         approvalAsk = evaluation
+        shadow = evaluation.shadow
       }
     }
 
@@ -21912,7 +21932,7 @@ export class SessionManager {
         requestId,
         stage: 'pending_approval',
         policyVersion,
-        hostId: this.deps.hostId ?? 'local',
+        hostId: this.deps.approvalHostId ?? this.deps.hostId ?? 'local',
         sessionId: request.facts.sessionId,
         rootSessionId: request.facts.rootSessionId,
         origin: request.facts.origin,
@@ -22020,6 +22040,36 @@ export class SessionManager {
           },
         },
       ])
+      if (shadow)
+        void shadow()
+          .then((hint) => {
+            const entry = live.thread.byId[pending.toolEntryId]
+            if (
+              !hint ||
+              this.live.get(live.id) !== live ||
+              live.permissions.get(requestId) !== pending ||
+              entry?.kind !== 'tool' ||
+              entry.permission?.requestId !== requestId
+            )
+              return
+            pending.hintShown = true
+            if (hint.injectionSuspected && pending.fineGrant) {
+              delete pending.fineGrant
+              pending.options = pending.options.filter(
+                (option) => option.id !== KETTU_ALLOW_FINE_SESSION_OPTION_ID,
+              )
+            }
+            this.emit(live, [
+              {
+                op: 'entry.update',
+                id: pending.toolEntryId,
+                changes: {
+                  permission: { ...entry.permission, options: pending.options, shadowHint: hint },
+                },
+              },
+            ])
+          })
+          .catch(() => {})
       const status = live.thread.session.status
       if (!request.nonBlocking && (status === 'running' || status === 'ready')) {
         this.update(live, {
@@ -22106,7 +22156,8 @@ export class SessionManager {
         requestId,
         stage,
         policyVersion: pending.policyVersion,
-        hostId: this.deps.hostId ?? 'local',
+        hintShown: pending.hintShown,
+        hostId: this.deps.approvalHostId ?? this.deps.hostId ?? 'local',
         sessionId: pending.facts.sessionId,
         rootSessionId: pending.facts.rootSessionId,
         origin: pending.facts.origin,

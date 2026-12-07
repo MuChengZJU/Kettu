@@ -1588,6 +1588,10 @@ export interface DiagnosticsBundle {
 /** Every request the agent host accepts, keyed by method name. */
 export interface HostContract {
   'agents.list': { params: void; result: AgentStatus[] }
+  'approval.testProvider': {
+    params: { configId: 'tier1' | 'tier2' }
+    result: { ok: boolean; latencyMs: number | null }
+  }
   'approval.listSessionGrants': {
     params: Record<string, never>
     result: { id: string; sessionId: string; label: string; policyVersion: number }[]
@@ -3598,6 +3602,7 @@ export const REMOVED_PLUGIN_METHODS = [
 
 export const HOST_METHODS = [
   'agents.list',
+  'approval.testProvider',
   'approval.listSessionGrants',
   'approval.revokeSessionGrant',
   'approval.revokeSessionGrants',

@@ -44,6 +44,24 @@ const save = (value: unknown): Promise<void> =>
   writeFile(join(dir, 'settings.json'), typeof value === 'string' ? value : JSON.stringify(value))
 
 describe('approval policy reload', () => {
+  it('requires a full day of shadow observation and an explicit switch to active mode', async () => {
+    const store = await SettingsStore.load(dir)
+    const active = { approval: { smart: { shadowMode: false } } }
+    store.update({ approval: { smart: { tier1: { enabled: true } } } })
+    const start = store.get().approval.shadowStartedAt!
+    try {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(start + 86400000 - 1)
+      expect(() => store.update(active)).toThrow(/24 hours/)
+      vi.setSystemTime(start + 86400000)
+      expect(store.get().approval.smart.shadowMode).toBe(true)
+      expect(store.update(active).approval.smart.shadowMode).toBe(false)
+    } finally {
+      vi.useRealTimers()
+      await store.flush()
+    }
+  })
+
   it('applies an external change, retains the snapshot on invalid replacement, and merges later edits', async () => {
     const store = await SettingsStore.load(dir)
     store.watchPolicy(join(dir, 'settings.json'))

@@ -1,3 +1,5 @@
+import { smartConfig } from '@shared/approval-provider'
+import { approvedEndpoint } from '../agent-host/approval/safe-outbound'
 import type { McpConfigSource } from '@shared/mcp-discovery'
 // Pure validation and merging of settings.json and of the renderer's patches.
 
@@ -528,6 +530,20 @@ const SECTION_FIELDS = {
     allowAgentHandoff: isBoolean,
   },
   approval: {
+    shadowStartedAt: (v: unknown) =>
+      typeof v === 'number' && Number.isSafeInteger(v) && v > 0
+        ? null
+        : 'Invalid shadow start time',
+    smart: (value: unknown): string | null => {
+      try {
+        const cfg = smartConfig(value)
+        for (const tier of [cfg.tier1, cfg.tier2])
+          if (tier.endpoint) approvedEndpoint(tier.endpoint)
+        return null
+      } catch (error) {
+        return String(error)
+      }
+    },
     rules: (value: unknown): string | null => {
       const error = validateRuleSets(value)
       if (error) return error
@@ -1552,6 +1568,8 @@ function normalizeProxy(proxy: ProxySettings): ProxySettings {
  */
 export function validateSettingsPatch(raw: unknown): SettingsPatch {
   if (!isRecord(raw)) throw new SettingsError('Settings patch must be an object')
+  if (isRecord(raw.approval) && 'shadowStartedAt' in raw.approval)
+    throw new SettingsError('Shadow timing is managed by the host')
   const problems: string[] = []
   // Sections kept as checked, without what a value may carry beyond its type.
   const checked: Partial<SettingsPatch> = {}
@@ -1750,6 +1768,27 @@ export function mergeSettings(
   for (const section of FIELD_SECTIONS) {
     const changes = patch[section]
     if (changes) Object.assign(next[section], changes)
+  }
+  if (patch.approval?.smart) {
+    next.approval.smart = smartConfig(patch.approval.smart, current.approval.smart)
+    const smart = next.approval.smart
+    if (
+      smart.tier1.enabled &&
+      !smart.shadowMode &&
+      (!current.approval.shadowStartedAt ||
+        Date.now() - current.approval.shadowStartedAt < 86400000)
+    )
+      throw new SettingsError('Active approval requires 24 hours of shadow mode')
+    if (!smart.tier1.enabled) delete next.approval.shadowStartedAt
+    else if (
+      smart.shadowMode &&
+      (!current.approval.shadowStartedAt || !current.approval.smart.shadowMode)
+    )
+      next.approval.shadowStartedAt = Date.now()
+    for (const tier of [next.approval.smart.tier1, next.approval.smart.tier2]) {
+      if (tier.enabled && (!tier.endpoint || !tier.model.trim()))
+        throw new SettingsError('An enabled approval tier requires an endpoint and model')
+    }
   }
   if (patch.approval?.rules)
     next.approval.rules = { ...current.approval.rules, ...patch.approval.rules }

@@ -14,6 +14,14 @@ import type {
 import type { ApprovalEffectKind } from './facts'
 
 export interface ApprovalAuditEvent {
+  readonly model?: string
+  readonly protocol?: string
+  readonly confidence?: number
+  readonly injectionRisk?: number
+  readonly latencyMs?: number
+  readonly shared?: boolean
+  readonly scoreVerdict?: 'allow' | 'deny' | 'ask'
+  readonly hintShown?: boolean
   readonly ts: string
   readonly auditId: string
   readonly requestId: string
@@ -205,6 +213,14 @@ export class ApprovalAuditLog {
       auditId: input.auditId ?? randomUUID(),
       requestId: sanitizeField(input.requestId),
       stage: input.stage,
+      model: input.model && sanitizeField(input.model),
+      protocol: input.protocol,
+      confidence: input.confidence,
+      injectionRisk: input.injectionRisk,
+      latencyMs: input.latencyMs,
+      shared: input.shared,
+      scoreVerdict: input.scoreVerdict,
+      hintShown: input.hintShown,
       policyVersion: input.policyVersion,
       hostId: sanitizeField(input.hostId),
       sessionId: sanitizeField(input.sessionId),

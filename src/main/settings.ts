@@ -1,4 +1,4 @@
-import { createHash, randomInt } from 'node:crypto'
+import { randomInt } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { FIGMA_LOCAL_MCP_URL, FIGMA_MCP_ID, FIGMA_REMOTE_MCP_URL } from '@shared/marketplace'
@@ -114,7 +114,6 @@ export class SettingsStore {
   private readonly listeners = new Set<SettingsListener>()
 
   private policyPath?: string
-  private ownWriteHash?: string
   private reloadGeneration = 0
   private fileWatcher?: FSWatcher
   private reloadTimer?: NodeJS.Timeout
@@ -261,14 +260,16 @@ export class SettingsStore {
     if (!path) throw Error('Approval policy reload is unavailable')
     const previous = this.current
     const generation = ++this.reloadGeneration
+    await this.flush()
     const read = await readJsonFile(path)
     if (previous !== this.current || generation !== this.reloadGeneration) return
     if (read.kind !== 'ok') throw Error('Could not reload approval policy')
-    if (this.ownWriteHash === createHash('sha256').update(JSON.stringify(read.value)).digest('hex'))
-      return
     const loaded = parseSettingsFile(read.value)
     if (loaded.problems.length || loaded.readOnly) throw Error('Invalid approval policy file')
-    this.replace({ ...previous, approval: loaded.settings.approval }, false)
+    const approval = { ...loaded.settings.approval }
+    delete approval.shadowStartedAt
+    const next = mergeSettings(previous, { approval })
+    this.replace(next, false)
   }
 
   get(): SettingsFile {
@@ -356,7 +357,6 @@ export class SettingsStore {
   }
 
   private save(): void {
-    this.ownWriteHash = createHash('sha256').update(JSON.stringify(this.current)).digest('hex')
     this.writer?.schedule(this.current)
   }
 }

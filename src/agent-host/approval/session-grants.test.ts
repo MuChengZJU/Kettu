@@ -52,7 +52,11 @@ describe('session grants', () => {
         1,
       ),
     ).toBeNull()
+    const current = grants.settlementGuard(['child', 'parent', 'root'])
+    grants.revokeTree('sibling')
+    expect(current()).toBe(true)
     grants.revokeTree('parent')
+    expect(current()).toBe(false)
     expect(grants.match(original!)).toBe(false)
   })
 })

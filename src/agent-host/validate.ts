@@ -2334,6 +2334,12 @@ export function createValidators(platform: Platform): Validators {
   }
 
   return {
+    'approval.testProvider': (params) => {
+      const o = fields(params)
+      if (Object.keys(o).length !== 1 || (o.configId !== 'tier1' && o.configId !== 'tier2'))
+        throw invalidParams('Expected a saved approval configuration ID')
+      return { configId: o.configId }
+    },
     'approval.listSessionGrants': () => ({}),
     'approval.revokeSessionGrant': (params) => ({
       grantId: string(fields(params), 'grantId', ID_CHARS),

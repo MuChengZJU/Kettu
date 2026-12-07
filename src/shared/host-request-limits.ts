@@ -14,6 +14,7 @@ const AGENT_MS = 120_000
 const NONE = null
 
 export const HOST_REQUEST_LIMITS: Readonly<Record<HostMethod, number | null>> = {
+  'approval.testProvider': AGENT_MS,
   'approval.listSessionGrants': HOST_MS,
   'approval.revokeSessionGrant': HOST_MS,
   'approval.revokeSessionGrants': HOST_MS,

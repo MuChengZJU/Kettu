@@ -107,7 +107,17 @@ export async function deriveGrant(
 
 export class SessionGrants {
   private readonly records = new Map<string, GrantCandidate>()
-  revision = 0
+  private readonly lifetimes = new Map<string, object>()
+
+  /** Captures only the executing session and its ancestors for an in-flight settlement. */
+  settlementGuard(chain: readonly string[]): () => boolean {
+    const tokens = chain.map((id) => {
+      const token = this.lifetimes.get(id) ?? {}
+      this.lifetimes.set(id, token)
+      return token
+    })
+    return () => chain.every((id, index) => this.lifetimes.get(id) === tokens[index])
+  }
   grant(candidate: GrantCandidate): void {
     if (!this.match(candidate)) this.records.set(randomUUID(), candidate)
   }
@@ -123,17 +133,18 @@ export class SessionGrants {
     }))
   }
   revoke(id: string): boolean {
-    const removed = this.records.delete(id)
-    if (removed) this.revision++
-    return removed
+    const record = this.records.get(id)
+    if (!record) return false
+    this.lifetimes.delete(record.subject.sessionId)
+    return this.records.delete(id)
   }
   revokeTree(id: string): void {
-    this.revision++
+    this.lifetimes.delete(id)
     for (const [grantId, { subject }] of this.records)
       if (subject.sessionId === id || subject.ancestors.includes(id)) this.records.delete(grantId)
   }
   clear(): void {
-    this.revision++
+    this.lifetimes.clear()
     this.records.clear()
   }
 }

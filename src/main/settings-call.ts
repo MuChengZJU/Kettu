@@ -23,6 +23,8 @@ export function answerSettingsCall(call: unknown, owner: SettingsOwner): Setting
     return { error: 'Not a settings call.' }
   }
   if (call.kind === 'change') {
+    if (isRecord(call.patch) && 'approval' in call.patch)
+      return { error: 'Only the host administrator can change approval policy.' }
     try {
       owner.settings.update(call.patch, { plugins: call.plugins === true })
     } catch (error) {
