@@ -18,6 +18,7 @@ import {
   type BotWorkSessionState,
 } from '@shared/bots'
 import { botWorktreeForLevel, grantLevelOfScope } from '@shared/bot-grants'
+import { isReadOnlyPermissionMode } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
 import { isPortError } from '@shared/port-rpc'
 import type { PathCompletion } from '@shared/remote/host-admin'
@@ -129,7 +130,11 @@ export async function dispatchRemoteBotSession(params: {
   if (call.bot.sourceKind === 'main' && call.mode) options.mode = call.mode
   if (call.serviceTier) options.service_tier = call.serviceTier
   const effectiveLevel = ownerTier !== null ? 'full' : grantLevelOfScope(call.scope.level)
-  const useWorktree = botWorktreeForLevel(effectiveLevel, { extraFolder: call.extraFolder })
+  const useWorktree = botWorktreeForLevel(effectiveLevel, {
+    extraFolder: call.extraFolder,
+    worktree: call.worktree,
+    readOnlyMode: isReadOnlyPermissionMode(call.mode),
+  })
 
   try {
     const created = (await callHost(call.hostId, 'sessions.create', {

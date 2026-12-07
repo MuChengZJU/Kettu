@@ -14,6 +14,7 @@ import {
   widerGrantIndices,
 } from './bot-grants'
 import type { BotGrant } from './bots'
+import { isReadOnlyPermissionMode } from './permission-modes'
 
 describe('Bot grant levels', () => {
   it('runs a session at the lowest of its grant, its entry ceiling and what was asked for', () => {
@@ -281,5 +282,27 @@ describe('wider grant detection for Bot-proposed create_bot cards', () => {
       { kind: 'ssh', serverId: 'srv-stage', level: 'exec' },
     ]
     expect(widerGrantIndices(proposed, proposerGrants, () => 'darwin')).toEqual([1, 2])
+  })
+
+  it('respects explicit worktree: false and read-only permission modes in botWorktreeForLevel', () => {
+    expect(botWorktreeForLevel('write')).toBe(true)
+    expect(botWorktreeForLevel('commands')).toBe(true)
+    expect(botWorktreeForLevel('full')).toBe(true)
+    expect(botWorktreeForLevel('read')).toBe(false)
+    expect(botWorktreeForLevel('write', { worktree: false })).toBe(false)
+    expect(botWorktreeForLevel('full', { worktree: false })).toBe(false)
+    expect(botWorktreeForLevel('write', { readOnlyMode: true })).toBe(false)
+    expect(botWorktreeForLevel('full', { readOnlyMode: true })).toBe(false)
+    expect(botWorktreeForLevel('write', { worktree: true, readOnlyMode: false })).toBe(true)
+
+    expect(isReadOnlyPermissionMode('read-only')).toBe(true)
+    expect(isReadOnlyPermissionMode('readonly')).toBe(true)
+    expect(isReadOnlyPermissionMode('plan')).toBe(true)
+    expect(isReadOnlyPermissionMode(' PLAN ')).toBe(true)
+    expect(isReadOnlyPermissionMode('default')).toBe(false)
+    expect(isReadOnlyPermissionMode('ask')).toBe(false)
+    expect(isReadOnlyPermissionMode('full-access')).toBe(false)
+    expect(isReadOnlyPermissionMode(null)).toBe(false)
+    expect(isReadOnlyPermissionMode(undefined)).toBe(false)
   })
 })

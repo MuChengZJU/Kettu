@@ -56,6 +56,7 @@ import {
   botModeAllowedByCeiling,
   captureTaskPermissionFromConfig,
   effectiveModeOf,
+  isReadOnlyPermissionMode,
   KETTU_ALLOW_SESSION_OPTION_ID,
   modeOptionIdFor,
   resolveInheritedParentMode,
@@ -5929,7 +5930,13 @@ export class SessionManager {
     const level = params.level
     let worktree: WorktreeRecord | undefined
     let newWorktree = false
-    if (botWorktreeForLevel(level, { extraFolder: params.registerProject === false })) {
+    if (
+      botWorktreeForLevel(level, {
+        extraFolder: params.registerProject === false,
+        worktree: params.worktree,
+        readOnlyMode: isReadOnlyPermissionMode(params.mode),
+      })
+    ) {
       worktree = await this.createBotWorktree(projectPath, params.title)
       newWorktree = worktree !== undefined
     }
@@ -10623,7 +10630,13 @@ export class SessionManager {
           : params.scope
             ? grantLevelOfScope(params.scope.level)
             : 'read'
-      if (botWorktreeForLevel(botLevel, { extraFolder: params.registerProject === false })) {
+      const requestedMode = typeof params.options?.mode === 'string' ? params.options.mode : null
+      if (
+        botWorktreeForLevel(botLevel, {
+          extraFolder: params.registerProject === false,
+          readOnlyMode: isReadOnlyPermissionMode(requestedMode),
+        })
+      ) {
         const text = params.title?.trim() || (prompt && fallbackTitle(prompt)) || ''
         worktree = await this.createBotWorktree(projectPath, text)
         newWorktree = worktree !== undefined

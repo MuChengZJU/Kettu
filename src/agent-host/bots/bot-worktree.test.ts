@@ -207,7 +207,7 @@ describe('Bot worktree allocation with SessionManager and real Git repos (#3902)
     const { sessions, newSessionCwds } = createHarness()
     await sessions.load()
 
-    // 1. Write-capable Bot work session gets a worktree cut from `dev` even when worktree: false is passed.
+    // 1. Write-capable Bot work session gets a worktree cut from `dev` by default.
     const writeRes = await sessions.createBotWorkSession({
       projectPath: repoDir,
       agentId: 'claude-code',
@@ -215,7 +215,6 @@ describe('Bot worktree allocation with SessionManager and real Git repos (#3902)
       prompt: 'Fix auth check',
       title: 'Fix auth check',
       level: 'write',
-      worktree: false,
       bot: makeBotRef({ requestId: 'req-write' }),
     })
     const writeSummary = sessions.summary(writeRes.sessionId)
@@ -444,5 +443,38 @@ describe('Bot worktree allocation with SessionManager and real Git repos (#3902)
     expect(git(repoDir, 'branch', '--list', dropped.worktree.branch).trim()).toBe('')
     // The user's own checkout is never touched.
     expect(git(repoDir, 'branch', '--show-current').trim()).toBe('feat/user-wip')
+  })
+
+  it('skips worktree when worktree: false or a read-only permission mode is explicitly requested', async () => {
+    const { sessions, newSessionCwds } = createHarness()
+    await sessions.load()
+
+    const noWtRes = await sessions.createBotWorkSession({
+      projectPath: repoDir,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'Edit in place',
+      title: 'Edit in place',
+      level: 'write',
+      worktree: false,
+      bot: makeBotRef({ requestId: 'req-no-wt' }),
+    })
+    expect(noWtRes.branch).toBeNull()
+    expect(sessions.summary(noWtRes.sessionId).worktree).toBeUndefined()
+    expect(newSessionCwds[0]).toBe(repoDir)
+
+    const planRes = await sessions.createBotWorkSession({
+      projectPath: repoDir,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'Audit architecture',
+      title: 'Audit architecture',
+      level: 'full',
+      mode: 'plan',
+      bot: makeBotRef({ requestId: 'req-plan' }),
+    })
+    expect(planRes.branch).toBeNull()
+    expect(sessions.summary(planRes.sessionId).worktree).toBeUndefined()
+    expect(newSessionCwds[1]).toBe(repoDir)
   })
 })
