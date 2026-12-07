@@ -3798,10 +3798,10 @@ export function createValidators(platform: Platform): Validators {
     'sessions.toolRespondPermission': (params) => {
       const base = permissionResponseParams(params)
       const o = fields(params)
-      let actor: 'user' | 'bot' | undefined
+      let actor: 'user' | 'bot' | 'relay' | undefined
       if (o.actor !== undefined) {
-        if (o.actor !== 'user' && o.actor !== 'bot') {
-          throw invalidParams('actor must be user or bot')
+        if (o.actor !== 'user' && o.actor !== 'bot' && o.actor !== 'relay') {
+          throw invalidParams('actor must be user, bot, or relay')
         }
         actor = o.actor
       }

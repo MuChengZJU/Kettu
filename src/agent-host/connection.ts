@@ -25,6 +25,7 @@ import type {
 } from '@shared/thread'
 import type { AgentId } from '@shared/agents'
 import type { SessionOrigin } from '@shared/approval'
+import type { AgyAskRule } from './acp/agy-auto-policy'
 import type { ApprovalFacts } from './approval/facts'
 import type { AdapterCandidate } from './approval/rules'
 import type { Shell } from './command-safety'
@@ -59,6 +60,8 @@ export interface PermissionRequest {
   facts?: ApprovalFacts
   /** Adapter pre-allow / session-grant candidate routed through ApprovalEngine instead of bypassing. */
   adapterCandidate?: AdapterCandidate
+  /** Antigravity user `permissions.ask` rules that must override L1, session grants, and Full mode. */
+  agyUserAskRules?: readonly AgyAskRule[]
 }
 
 /** `note` is set only for an option that takes one, and only when the user wrote something. */

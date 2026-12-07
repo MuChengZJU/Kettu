@@ -1,10 +1,14 @@
 // Live sessions: the authoritative thread state, prompts, permissions, cancellation, the
 // session lifecycle, sub-sessions, and the session index.
 
-import { normalizeApprovalSettings, type ApprovalAnswerActor } from '@shared/approval'
+import {
+  normalizeApprovalSettings,
+  type ApprovalAnswerActor,
+  type RedlineCode,
+} from '@shared/approval'
 import type { DeviceAccessAnswer, DeviceAccessDecision } from '@shared/device-agent'
 import type { ApprovalAuditLog } from './approval/audit'
-import type { ApprovalEngine } from './approval/engine'
+import { summarizeApprovalTarget, type ApprovalEngine } from './approval/engine'
 import type { ApprovalFacts } from './approval/facts'
 import type {
   GenUiAnswer,
@@ -1040,6 +1044,7 @@ export interface SessionManagerDeps {
     requestId: string,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
+    actor?: 'user' | 'bot' | 'relay',
   ): Promise<NonNullable<ToolEntry['permissionResult']>>
   /** Extra client ports showing a session via another surface (such as `bots.show`). */
   showingPorts?(sessionId: string): readonly string[]
@@ -1199,8 +1204,14 @@ interface PendingRequest {
   }
   /** True when L3 hard redline matched: must be confirmed manually once by the user. */
   manualOnce: boolean
+  /** False when force-manual, ceiling-exceeded, redline, or audit-unhealthy forbids batch auto-allow. */
+  allowBatchAutoResolve: boolean
+  /** Exact set of actors permitted to approve this pending request. */
+  allowedActors: readonly ApprovalAnswerActor[]
   /** Policy version active when this pending request was created. */
   policyVersion: number
+  /** Redline code recorded when this request entered pending_approval (if any). */
+  redlineCode: RedlineCode | null
   /** Audit id recorded when this request entered pending_approval (if any). */
   auditId: string | null
   /** Immutable approval facts captured at protocol decode time (if any). */
@@ -7135,7 +7146,7 @@ export class SessionManager {
     requestId: string,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
-    actor: 'user' | 'bot' = 'bot',
+    actor: 'user' | 'bot' | 'relay' = 'bot',
   ): Promise<NonNullable<ToolEntry['permissionResult']>> {
     const live = this.live.get(sessionId)
     const toolEntryId = live?.permissions.get(requestId)?.toolEntryId ?? null
@@ -21182,11 +21193,18 @@ export class SessionManager {
       (preAsked?.kind === 'tool' && preAsked.question !== undefined),
     )
 
+    // Allocate requestId once before the first await so consecutive or concurrent evaluations
+    // never reuse or collide on audit/request IDs.
+    const requestId = `${this.requestPrefix}${++this.requestCounter}`
+
     // Insertion Point 1: Unified approval interceptor for managed harnesses.
     let approvalAsk: {
       manualOnce: boolean
+      allowBatchAutoResolve: boolean
+      allowedActors: readonly ApprovalAnswerActor[]
       risk: 'safe' | 'risky' | 'destructive'
       ruleId: string
+      redlineCode?: RedlineCode
       explanation: string
       filteredOptions: PermissionOption[]
       allowSessionOption: boolean
@@ -21199,6 +21217,9 @@ export class SessionManager {
       request.facts &&
       this.isApprovalManaged(live.record.agentId)
     ) {
+      const rootLive = this.rootLiveOf(live)
+      const effectiveMode = this.effectiveCeilingMode(live, rootLive)
+      const startedModeHold = this.hasReadOnlyStartedModeHold(live, rootLive)
       const scopeActive =
         live.routineScope !== null && (live.record.origin !== 'routine' || !live.routineTurnEnded)
       const taskStepActive =
@@ -21215,19 +21236,19 @@ export class SessionManager {
           : live.record.origin === 'task'
             ? 'task'
             : 'routine'
-      const evalRequestId = `${this.requestPrefix}${this.requestCounter + 1}`
       const evaluation = await this.deps.approvalEngine.evaluate({
-        requestId: evalRequestId,
+        requestId,
         hostId: this.deps.hostId ?? 'local',
         interactive: false,
         headless: this.autoFixSessions.has(live.id),
         facts: request.facts,
         options: request.options,
         ceiling: {
-          mode: this.currentSessionMode(live),
+          mode: effectiveMode,
           scopeActive: anyScopeActive,
           withinScope: scopeAllowed,
           ...(anyScopeActive ? { scopeBy } : {}),
+          ...(startedModeHold ? { startedModeHold: true } : {}),
         },
         safeTemp: {
           cwd: workDir(live.record),
@@ -21235,6 +21256,7 @@ export class SessionManager {
           platform: this.deps.platform,
         },
         ...(request.adapterCandidate ? { adapterCandidate: request.adapterCandidate } : {}),
+        ...(request.agyUserAskRules ? { agyUserAskRules: request.agyUserAskRules } : {}),
       })
       if (evaluation.kind === 'auto_allow') {
         this.emit(live, [
@@ -21382,7 +21404,6 @@ export class SessionManager {
       this.touch(live.id)
       return deny ? { optionId: deny.id } : 'cancelled'
     }
-    const requestId = `${this.requestPrefix}${++this.requestCounter}`
     const { elicitation } = request
     const plan = request.plan === undefined ? null : planRevision(live.thread, request.toolEntryId)
     const asked = live.thread.byId[request.toolEntryId]
@@ -21445,6 +21466,13 @@ export class SessionManager {
     }
     const policyVersion =
       approvalAsk?.policyVersion ?? this.deps.approvalEngine?.getPolicyVersion() ?? 1
+    const allowBatchAutoResolve = approvalAsk ? approvalAsk.allowBatchAutoResolve : !manualOnce
+    const allowedActors: readonly ApprovalAnswerActor[] = approvalAsk
+      ? approvalAsk.allowedActors
+      : manualOnce
+        ? ['user']
+        : ['user', 'relay', 'bot', 'batch_full_access', 'batch_session_gate']
+    const redlineCode: RedlineCode | null = approvalAsk?.redlineCode ?? null
     let pendingAuditId: string | null = null
     if (this.deps.approvalAudit && request.facts) {
       const rec = await this.deps.approvalAudit.record({
@@ -21462,15 +21490,10 @@ export class SessionManager {
         effectKind: request.facts.effectKind,
         mcpServer: request.facts.mcp?.canonicalServer ?? null,
         mcpTool: request.facts.mcp?.tool ?? null,
-        redactedTarget:
-          request.facts.commands[0]?.raw ??
-          request.facts.paths.delete[0]?.raw ??
-          request.facts.paths.write[0]?.raw ??
-          request.facts.paths.read[0]?.raw ??
-          request.facts.rawToolName,
+        redactedTarget: summarizeApprovalTarget(request.facts),
         decisionSource: approvalAsk?.ruleId ?? 'ask_user',
         ruleId: approvalAsk?.ruleId ?? null,
-        redlineCode: null,
+        redlineCode,
         manualOnce,
         actor: 'engine',
         deviceId: null,
@@ -21497,7 +21520,10 @@ export class SessionManager {
           ? { sessionAllow: { allowOnceId: allowOnceForSession.id, action: sessionAllowAction } }
           : {}),
         manualOnce,
+        allowBatchAutoResolve,
+        allowedActors,
         policyVersion,
+        redlineCode,
         auditId: pendingAuditId,
         facts: request.facts ?? null,
         answer: (answer) => {
@@ -21640,15 +21666,10 @@ export class SessionManager {
         effectKind: pending.facts.effectKind,
         mcpServer: pending.facts.mcp?.canonicalServer ?? null,
         mcpTool: pending.facts.mcp?.tool ?? null,
-        redactedTarget:
-          pending.facts.commands[0]?.raw ??
-          pending.facts.paths.delete[0]?.raw ??
-          pending.facts.paths.write[0]?.raw ??
-          pending.facts.paths.read[0]?.raw ??
-          pending.facts.rawToolName,
+        redactedTarget: summarizeApprovalTarget(pending.facts),
         decisionSource: typeof result === 'string' ? result : result.optionId,
         ruleId: typeof result === 'string' ? null : (result.ruleId ?? null),
-        redlineCode: null,
+        redlineCode: pending.redlineCode,
         manualOnce: pending.manualOnce,
         actor,
         deviceId: device?.id ?? null,
@@ -21808,22 +21829,58 @@ export class SessionManager {
     }
   }
 
+  private rootLiveOf(live: Live): Live {
+    let current = live
+    const seen = new Set<string>([current.id])
+    while (current.record.origin === 'subagent' && current.record.parentId !== null) {
+      if (seen.has(current.record.parentId)) break
+      seen.add(current.record.parentId)
+      const parent = this.live.get(current.record.parentId)
+      if (!parent) break
+      current = parent
+    }
+    return current
+  }
+
+  private effectiveCeilingMode(live: Live, rootLive: Live): string | null {
+    const own = this.currentSessionMode(live)
+    const root = rootLive === live ? own : this.currentSessionMode(rootLive)
+    const isReadOnly = (m: string | null): boolean =>
+      m !== null &&
+      (m.toLowerCase() === 'plan' ||
+        m.toLowerCase() === 'read-only' ||
+        m.toLowerCase() === 'readonly')
+    if (isReadOnly(root)) return root
+    return own
+  }
+
+  private hasReadOnlyStartedModeHold(live: Live, rootLive: Live): boolean {
+    const holds = [live.startedMode, rootLive === live ? null : rootLive.startedMode]
+    return holds.some((hold) => {
+      if (!hold) return false
+      if (hold.ceiling === 1 || hold.starter === 1) return true
+      const wanted = hold.wanted?.toLowerCase()
+      return wanted === 'plan' || wanted === 'read-only' || wanted === 'readonly'
+    })
+  }
+
   /** Insertion Point 2: Unified settlement guard enforcing manualOnce seal and actor boundaries. */
   private verifyPendingAnswer(
-    pending: PendingRequest,
+    pending: Pick<PendingRequest, 'manualOnce' | 'allowBatchAutoResolve' | 'allowedActors'>,
     actor: ApprovalAnswerActor,
     option: PermissionOption,
   ): void {
-    if (!pending.manualOnce) return
     const isAllow = option.kind === 'allow_once' || option.kind === 'allow_always'
-    if (isAllow && actor !== 'user') {
+    if (isAllow && !pending.allowedActors.includes(actor)) {
       throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
     }
     if (
-      option.id === KETTU_ALLOW_SESSION_OPTION_ID ||
-      option.kind === 'allow_always' ||
-      (option.kind !== 'allow_once' && option.kind !== 'reject_once')
+      (pending.manualOnce || !pending.allowBatchAutoResolve) &&
+      (option.id === KETTU_ALLOW_SESSION_OPTION_ID || option.kind === 'allow_always')
     ) {
+      throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+    }
+    if (pending.manualOnce && option.kind !== 'allow_once' && option.kind !== 'reject_once') {
       throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
     }
   }
@@ -21844,8 +21901,28 @@ export class SessionManager {
       if (!this.deps.botWorkRequestAnswered) {
         throw notFound(t('session.waiting.permission.gone'))
       }
+      if ('optionId' in answer) {
+        const option = workReq.permission.options.find((o) => o.id === answer.optionId)
+        if (!option) {
+          throw invalidParams(`${answer.optionId} is not an option of request ${requestId}`)
+        }
+        const manualOnce = workReq.permission.manualOnce === true
+        this.verifyPendingAnswer(
+          {
+            manualOnce,
+            allowBatchAutoResolve: !manualOnce,
+            allowedActors: manualOnce
+              ? ['user']
+              : ['user', 'relay', 'bot', 'batch_full_access', 'batch_session_gate'],
+          },
+          actor,
+          option,
+        )
+      }
+      const forwardedActor: 'user' | 'bot' | 'relay' =
+        actor === 'user' || actor === 'bot' || actor === 'relay' ? actor : 'bot'
       return this.deps
-        .botWorkRequestAnswered(sessionId, requestId, answer, device)
+        .botWorkRequestAnswered(sessionId, requestId, answer, device, forwardedActor)
         .then((result) => {
           this.settleBotWorkRequestEntry(sessionId, requestId, result)
           live.answered.set(requestId, device ?? null)
@@ -22033,14 +22110,29 @@ export class SessionManager {
     relay: PermissionRelay,
   ): void {
     this.recordOf(sessionId)
-    const pending = this.live.get(sessionId)?.permissions.get(requestId)
+    const live = this.live.get(sessionId)
+    const workReq = live?.workRequests.get(requestId)
+    if (workReq) {
+      const option = workReq.permission.options.find((o) => o.id === optionId)
+      const plain =
+        !workReq.permission.questions && !workReq.permission.plan && !workReq.permission.elicitation
+      if (
+        !plain ||
+        (option?.kind !== 'allow_once' && option?.kind !== 'reject_once') ||
+        (workReq.permission.manualOnce && option?.kind === 'allow_once')
+      ) {
+        throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+      }
+    }
+    const pending = live?.permissions.get(requestId)
     if (pending) {
       const option = pending.options.find((o) => o.id === optionId)
       const plain = !pending.questions && !pending.plan && !pending.elicitation
       if (
         !plain ||
         (option?.kind !== 'allow_once' && option?.kind !== 'reject_once') ||
-        (pending.manualOnce && option?.kind === 'allow_once')
+        ((pending.manualOnce || !pending.allowedActors.includes('relay')) &&
+          option?.kind === 'allow_once')
       ) {
         throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
       }
@@ -22447,12 +22539,14 @@ export class SessionManager {
     return targets
   }
 
-  /** Returns the `allow_once` option for a plain blocking tool permission request that Full access can auto-approve. */
+  /** Returns the `allow_once` option for a plain blocking tool permission request that batch auto-resolve can approve. */
   private autoAllowOptionForFullAccess(
     target: Live,
     pending: PendingRequest,
+    batchActor: 'batch_full_access' | 'batch_session_gate' = 'batch_full_access',
   ): PermissionOption | null {
-    if (pending.manualOnce) return null
+    if (pending.manualOnce || !pending.allowBatchAutoResolve) return null
+    if (!pending.allowedActors.includes(batchActor)) return null
     if (pending.questions || pending.plan || pending.elicitation || pending.nonBlocking) {
       return null
     }
@@ -22522,11 +22616,9 @@ export class SessionManager {
   private allowPendingForSessionGate(live: Live): void {
     let changed = false
     for (const [requestId, pending] of [...live.permissions]) {
-      if (pending.manualOnce) continue
-      const entry = live.thread.byId[pending.toolEntryId]
-      if (entry?.kind === 'tool' && entry.permission?.risk === 'destructive') continue
-      const allow = this.autoAllowOptionForFullAccess(live, pending)
+      const allow = this.autoAllowOptionForFullAccess(live, pending, 'batch_session_gate')
       if (!allow) continue
+      this.verifyPendingAnswer(pending, 'batch_session_gate', allow)
       this.settlePermission(
         live,
         requestId,
@@ -22548,9 +22640,9 @@ export class SessionManager {
     for (const target of this.fullAccessTargets(root)) {
       let changed = false
       for (const [requestId, pending] of [...target.permissions]) {
-        if (pending.manualOnce) continue
-        const allow = this.autoAllowOptionForFullAccess(target, pending)
+        const allow = this.autoAllowOptionForFullAccess(target, pending, 'batch_full_access')
         if (!allow) continue
+        this.verifyPendingAnswer(pending, 'batch_full_access', allow)
         this.settlePermission(
           target,
           requestId,

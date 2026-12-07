@@ -13,7 +13,12 @@ import {
   normalizePath,
 } from '../acp/agy-auto-policy'
 import { SERVICE_NAME } from '../service-name'
-import type { ApprovalFacts, CanonicalPathFact, ExtractedCommandFact } from './facts'
+import {
+  buildCanonicalPathFact,
+  type ApprovalFacts,
+  type CanonicalPathFact,
+  type ExtractedCommandFact,
+} from './facts'
 
 export interface SafeTempContext {
   readonly cwd?: string | null
@@ -99,28 +104,19 @@ export async function resolveSafeTempRoots(ctx: SafeTempContext): Promise<string
   const pathApi = platform === 'win32' ? path.win32 : path.posix
   const hostMatches = (platform === 'win32') === (process.platform === 'win32')
 
-  const rawRoots = new Set<string>()
+  const systemRoots = new Set<string>()
   if (ctx.tempDirs && ctx.tempDirs.length > 0) {
     for (const dir of ctx.tempDirs) {
-      if (dir) rawRoots.add(dir)
+      if (dir) systemRoots.add(dir)
     }
   } else {
-    if (platform !== 'win32') rawRoots.add('/tmp')
+    if (platform !== 'win32') systemRoots.add('/tmp')
     const sysTmp = os.tmpdir()
-    if (sysTmp) rawRoots.add(sysTmp)
-  }
-
-  if (ctx.cwd) {
-    rawRoots.add(pathApi.join(ctx.cwd, 'tmp'))
-    rawRoots.add(pathApi.join(ctx.cwd, 'scratch'))
-  }
-  if (ctx.botWorkspace) {
-    rawRoots.add(pathApi.join(ctx.botWorkspace, 'tmp'))
-    rawRoots.add(pathApi.join(ctx.botWorkspace, 'scratch'))
+    if (sysTmp) systemRoots.add(sysTmp)
   }
 
   const normalized = new Set<string>()
-  for (const root of rawRoots) {
+  for (const root of systemRoots) {
     const norm = normalizePath(root, null, platform, homeDir)
     normalized.add(norm)
     if (hostMatches) {
@@ -129,6 +125,44 @@ export async function resolveSafeTempRoots(ctx: SafeTempContext): Promise<string
         normalized.add(normalizePath(real, null, platform, homeDir))
       } catch {
         // Directory may not exist yet; lexical root still applies.
+      }
+    }
+  }
+
+  // Project and bot-workspace temp roots MUST stay anchored strictly inside their real parent
+  // directory. If `<cwd>/tmp` or `<cwd>/scratch` is a symlink escaping outside `<cwd>`, reject it.
+  const anchors: string[] = []
+  if (ctx.cwd) anchors.push(ctx.cwd)
+  if (ctx.botWorkspace) anchors.push(ctx.botWorkspace)
+
+  for (const anchor of anchors) {
+    let anchorReal = normalizePath(anchor, null, platform, homeDir)
+    if (hostMatches) {
+      try {
+        anchorReal = normalizePath(await realpath(anchor), null, platform, homeDir)
+      } catch {
+        // Anchor does not exist on disk yet; keep lexical anchor.
+      }
+    }
+    for (const sub of ['tmp', 'scratch']) {
+      const candidate = pathApi.join(anchor, sub)
+      const anchoredFallback = normalizePath(pathApi.join(anchorReal, sub), null, platform, homeDir)
+      if (!hostMatches) {
+        normalized.add(anchoredFallback)
+        continue
+      }
+      try {
+        const realChild = normalizePath(await realpath(candidate), null, platform, homeDir)
+        if (isStrictlyInsideDir(realChild, anchorReal, platform)) {
+          normalized.add(realChild)
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOENT') {
+          // Directory does not exist yet; anchored lexical path under real anchor is safe.
+          normalized.add(anchoredFallback)
+        }
+        // On symlink loop (ELOOP) or permission error, fail closed by omitting this root.
       }
     }
   }
@@ -217,13 +251,13 @@ function isCoreDeleteTarget(
   return false
 }
 
-function checkCommandSteps(
+async function checkCommandSteps(
   cmd: ExtractedCommandFact,
   safeTempRoots: readonly string[],
   ctx: SafeTempContext,
   platform: Platform,
   homeDir: string,
-): RedlineVerdict | null {
+): Promise<RedlineVerdict | null> {
   if (cmd.parseState === 'unparseable' || cmd.parseState === 'opaque_compound') {
     return {
       code: 'INCOMPLETE_OR_OPAQUE_EXECUTION',
@@ -317,7 +351,7 @@ function checkCommandSteps(
     }
 
     // 5. Recursive or mass delete outside safe temp directories
-    const deleteVerdict = checkDeleteStep(
+    const deleteVerdict = await checkDeleteStep(
       head,
       args,
       cmd.cwd,
@@ -449,7 +483,7 @@ function checkGitStep(args: readonly string[]): RedlineVerdict | null {
   return null
 }
 
-function checkDeleteStep(
+async function checkDeleteStep(
   head: string,
   args: readonly string[],
   cwd: string | null,
@@ -457,7 +491,7 @@ function checkDeleteStep(
   ctx: SafeTempContext,
   platform: Platform,
   homeDir: string,
-): RedlineVerdict | null {
+): Promise<RedlineVerdict | null> {
   if (head === 'rm' || head === 'rimraf') {
     let hasRecursiveOrForce = head === 'rimraf'
     const targets: string[] = []
@@ -489,17 +523,25 @@ function checkDeleteStep(
     }
 
     for (const target of targets) {
-      const norm = normalizePath(target, cwd, platform, homeDir)
-      if (isCredentialPath(norm, cwd, ctx, platform, homeDir)) {
+      const fact = await buildCanonicalPathFact(target, cwd, platform, homeDir)
+      if (fact.canonical === null) {
+        return {
+          code: 'INCOMPLETE_OR_OPAQUE_EXECUTION',
+          target,
+          detail: `Deletion target could not be safely canonicalized (${target})`,
+        }
+      }
+      const resolved = fact.canonical
+      if (isCredentialPath(resolved, cwd, ctx, platform, homeDir)) {
         return {
           code: 'CREDENTIAL_OR_KEY_PATH',
           target,
           detail: `Deletion targets sensitive credential path (${target})`,
         }
       }
-      const inSafeTemp = isStrictlyInSafeTemp(norm, safeTempRoots, ctx)
+      const inSafeTemp = isStrictlyInSafeTemp(resolved, safeTempRoots, ctx)
       if (inSafeTemp) continue
-      if (hasRecursiveOrForce || isCoreDeleteTarget(norm, cwd, platform, homeDir)) {
+      if (hasRecursiveOrForce || isCoreDeleteTarget(resolved, cwd, platform, homeDir)) {
         return {
           code: 'RECURSIVE_OR_MASS_DELETE',
           target: `${head} ${args.join(' ')}`.slice(0, 120),
@@ -522,11 +564,14 @@ function checkDeleteStep(
     )
     const targets = args.filter((a) => !a.startsWith('-') && !a.startsWith('/'))
     if (isRecursiveOrForce) {
-      const allSafeTemp =
-        targets.length > 0 &&
-        targets.every((t) =>
-          isStrictlyInSafeTemp(normalizePath(t, cwd, platform, homeDir), safeTempRoots, ctx),
-        )
+      let allSafeTemp = targets.length > 0
+      for (const t of targets) {
+        const fact = await buildCanonicalPathFact(t, cwd, platform, homeDir)
+        if (fact.canonical === null || !isStrictlyInSafeTemp(fact.canonical, safeTempRoots, ctx)) {
+          allSafeTemp = false
+          break
+        }
+      }
       if (!allSafeTemp) {
         return {
           code: 'RECURSIVE_OR_MASS_DELETE',
@@ -539,8 +584,8 @@ function checkDeleteStep(
 
   if (head === 'find' && args.some((a) => a === '-delete')) {
     const searchRoot = args.find((a) => !a.startsWith('-')) ?? '.'
-    const norm = normalizePath(searchRoot, cwd, platform, homeDir)
-    if (!isStrictlyInSafeTemp(norm, safeTempRoots, ctx)) {
+    const fact = await buildCanonicalPathFact(searchRoot, cwd, platform, homeDir)
+    if (fact.canonical === null || !isStrictlyInSafeTemp(fact.canonical, safeTempRoots, ctx)) {
       return {
         code: 'RECURSIVE_OR_MASS_DELETE',
         target: `find ${args.join(' ')}`.slice(0, 120),
@@ -695,7 +740,7 @@ export async function evaluateRedlines(
 
   // 5. Command checks
   for (const cmd of facts.commands) {
-    const cmdVerdict = checkCommandSteps(cmd, safeTempRoots, ctx, platform, homeDir)
+    const cmdVerdict = await checkCommandSteps(cmd, safeTempRoots, ctx, platform, homeDir)
     if (cmdVerdict) return cmdVerdict
   }
 

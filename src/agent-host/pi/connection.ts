@@ -54,6 +54,7 @@ import {
   NAVIGATE_VARIABLE,
   PERMISSION_AUTO_ALLOW_VARIABLE,
   PERMISSION_GATE_VARIABLE,
+  PERMISSION_MANAGED_VARIABLE,
   PERMISSION_NONCE_VARIABLE,
   PERMISSION_TITLE,
   piAutoAllowTools,
@@ -1070,25 +1071,34 @@ export class PiConnection implements AgentConnection {
       session.permissionNonce = nonce
       extra[PERMISSION_GATE_VARIABLE] = '1'
       extra[PERMISSION_NONCE_VARIABLE] = nonce
-      extra[PERMISSION_AUTO_ALLOW_VARIABLE] = JSON.stringify(
-        piAutoAllowTools(session.options.mcpServers ?? []),
-      )
+      if (session.options.approvalManaged) {
+        extra[PERMISSION_MANAGED_VARIABLE] = '1'
+        extra[PERMISSION_AUTO_ALLOW_VARIABLE] = '[]'
+      } else {
+        extra[PERMISSION_AUTO_ALLOW_VARIABLE] = JSON.stringify(
+          piAutoAllowTools(session.options.mcpServers ?? []),
+        )
+      }
       extra[SCOPE_VARIABLE] = '1'
       extra[NAVIGATE_VARIABLE] = '1'
       const servers = piServers(session.options.mcpServers ?? [])
       if (servers.length > 0) extra[SERVERS_VARIABLE] = JSON.stringify(servers)
     } else {
       session.permissionNonce = null
+      if (session.options.approvalManaged && !session.hidden) {
+        if (!this.extension || !this.since(EXTENSION_SINCE)) {
+          throw new Error(t('pi.permissions.requiresExtension', { version: EXTENSION_SINCE }))
+        }
+      }
       if (this.extension && session.options.hidden !== 'side') {
         args.push('-e', this.extension)
-        if (session.options.approvalManaged && !session.hidden && this.since(EXTENSION_SINCE)) {
+        if (session.options.approvalManaged && !session.hidden) {
           const nonce = randomBytes(32).toString('hex')
           session.permissionNonce = nonce
           extra[PERMISSION_GATE_VARIABLE] = '1'
+          extra[PERMISSION_MANAGED_VARIABLE] = '1'
           extra[PERMISSION_NONCE_VARIABLE] = nonce
-          extra[PERMISSION_AUTO_ALLOW_VARIABLE] = JSON.stringify(
-            piAutoAllowTools(session.options.mcpServers ?? [], { approvalManaged: true }),
-          )
+          extra[PERMISSION_AUTO_ALLOW_VARIABLE] = '[]'
         }
         extra[SCOPE_VARIABLE] = '1'
         extra[NAVIGATE_VARIABLE] = '1'
@@ -1980,8 +1990,12 @@ export class PiConnection implements AgentConnection {
           homeDir: this.homeDir(),
           knownMcpServers,
         })
+        const legacyAutoAllowed =
+          !payload.parentToolCallId &&
+          piAutoAllowTools(session.options.mcpServers ?? []).includes(payload.toolName)
         const adapterCandidate =
-          !session.options.enforcePermissions && session.options.approvalManaged
+          session.options.approvalManaged &&
+          (!session.options.enforcePermissions || legacyAutoAllowed)
             ? { source: 'pi_ordinary' as const, optionId: PI_PERMISSION_ALLOW }
             : undefined
         answer = await target.requestPermission(

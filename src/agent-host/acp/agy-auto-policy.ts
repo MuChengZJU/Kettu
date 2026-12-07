@@ -2981,25 +2981,25 @@ export function evaluateAgyPermission(
     }
   }
 
-  // 2. 命中用户在当前会话主动授予的「本会话总是允许」规则。
-  if (ctx.sessionGrants && matchesSessionGrant(toolCall, ctx)) {
-    return { action: 'allow', source: 'session_grant' }
-  }
-
-  // 3. 非 Auto 模式：不替用户自动批准，但计算风险等级与可用的「本会话总是允许」选项。
-  if (!ctx.autoMode) {
-    return evaluateAskMetadata(toolCall, ctx)
-  }
-
-  // 4. Auto 模式下，若命中用户自己在 agy settings.json 中配置的 permissions.ask，绝不绕过。
+  // 2. 若命中用户自己在 agy settings.json 中配置的 permissions.ask，优先于会话授权与自动放行。
   if (matchesUserAskRules(toolCall, ctx)) {
     const meta = evaluateAskMetadata(toolCall, ctx)
     return {
       action: 'ask',
       risk: meta.action === 'ask' ? meta.risk : 'risky',
       reason: t('antigravity.auto.reason.userRule'),
-      sessionGrant: meta.action === 'ask' ? meta.sessionGrant : null,
+      sessionGrant: null,
     }
+  }
+
+  // 3. 命中用户在当前会话主动授予的「本会话总是允许」规则。
+  if (ctx.sessionGrants && matchesSessionGrant(toolCall, ctx)) {
+    return { action: 'allow', source: 'session_grant' }
+  }
+
+  // 4. 非 Auto 模式：不替用户自动批准，但计算风险等级与可用的「本会话总是允许」选项。
+  if (!ctx.autoMode) {
+    return evaluateAskMetadata(toolCall, ctx)
   }
 
   if (name === null) {

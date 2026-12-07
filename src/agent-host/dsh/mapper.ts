@@ -28,7 +28,14 @@ import type { ContentBlock, EventData, FileChangeMeta, SessionEvent, TodoItem } 
 /** Output a tool printed, its start cut once it grows past this. */
 const OUTPUT_LIMIT = 64 * 1024
 
-const SHELL_TOOLS = new Set(['bash', 'pwsh'])
+export const SHELL_TOOLS = new Set(['bash', 'pwsh'])
+
+/** Returns the explicit command shell for a DSH shell tool, or undefined for non-shell tools. */
+export function dshShellOf(name: string): 'powershell' | 'posix' | undefined {
+  if (name === 'pwsh') return 'powershell'
+  if (name === 'bash') return 'posix'
+  return undefined
+}
 /** Tools whose call the thread shows another way, as the plan: dsh's own and Kettu's. */
 function hidden(name: string): boolean {
   return name === 'todo_write' || isClaudeRowlessCall(name)

@@ -65,6 +65,7 @@ import {
 } from '@shared/remote/relay-regions'
 import type { Transport } from '@shared/remote/transport'
 import { webSocketTransport } from '@shared/remote/websocket-transport'
+import type { WelcomeApprovalInfo } from '@shared/approval'
 import type { DirectSettings } from '@shared/settings'
 import type { LogFn } from '../agent-host/storage'
 import { ActivityLog } from './activity'
@@ -197,6 +198,7 @@ export function startRemoteHost(
   let systemName = ''
   // 已配对设备默认允许使用终端，握手时始终向客户端同步该状态
   let terminal = true
+  let approvalInfo: WelcomeApprovalInfo | null = null
   // The relay: its main origin, Use the Kettu relay, and the account's access token now, which
   // the push gateway takes; with the relay token the relays get in its place once they take them.
   let relayUrl: string | null = null
@@ -417,6 +419,7 @@ export function startRemoteHost(
       log,
       relay: onRelay,
       relayId: () => relayId,
+      approval: () => approvalInfo,
       reverseHosts: () => init?.reverseHosts === true && client !== null,
       ...(daemonInfo
         ? {
@@ -947,6 +950,7 @@ export function startRemoteHost(
           log('warn', 'remote-host:init arrived twice; ignored')
           break
         }
+        approvalInfo = message.approval ?? null
         if (isLocale(message.locale)) setLocale(message.locale)
         running = begin(message)
         running.catch((error: unknown) => {
@@ -1148,6 +1152,10 @@ export function startRemoteHost(
         const allowed = message.allowed === true
         terminal = allowed
         withServing(({ server: s }) => s.setTerminal(allowed))
+        break
+      }
+      case 'remote-host:approval': {
+        approvalInfo = message.approval
         break
       }
       case 'remote-host:resume':

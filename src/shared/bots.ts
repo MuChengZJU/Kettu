@@ -1873,7 +1873,7 @@ export type BotRemoteCall =
       sessionId: string
       requestId: string
       answer: BotWorkPermissionAnswer
-      actor?: 'user' | 'bot'
+      actor?: 'user' | 'bot' | 'relay'
       device?: FromDevice
     }
   | { kind: 'copy_work_session'; hostId: string; sessionId: string }

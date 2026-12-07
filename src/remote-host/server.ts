@@ -10,6 +10,7 @@ import { addLogSecret } from '@shared/log/process-log'
 import { randomBytes } from 'node:crypto'
 import { open, realpath, type FileHandle } from 'node:fs/promises'
 import { deflateRawSync } from 'node:zlib'
+import type { WelcomeApprovalInfo } from '@shared/approval'
 import type { ArtifactTypeInfo } from '@shared/artifact-types'
 import type { HostMethod, HostResult } from '@shared/agent-host'
 import { errorAnswer, messageHeader } from '@shared/artifact-capabilities'
@@ -229,6 +230,8 @@ export interface RemoteServerOptions {
   reverseHosts?(): boolean
   /** 仅 daemon 提供：实时返回纯自建中继标志与客户端元数据，随 Welcome 下发。 */
   daemon?(): WelcomeDaemon | null
+  /** Live unified approval interceptor status reported in Welcome so peers know true coverage. */
+  approval?(): WelcomeApprovalInfo | null
   /** A device that was not paired was added, by any path. */
   joined?(device: PairedDevice, via: JoinedVia): void
   /** The relay regions, which devices that read them hear of; none without the relay. */
@@ -1664,6 +1667,7 @@ class DeviceSession {
     const clientId =
       this.server.account !== null ? (this.server.options.clientId?.() ?? null) : null
     const daemon = this.server.options.daemon?.() ?? null
+    const approval = this.server.options.approval?.() ?? null
     const welcome: Welcome = {
       type: 'welcome',
       protocol: this.version,
@@ -1694,6 +1698,7 @@ class DeviceSession {
       ...(this.server.account !== null ? { account: this.server.account } : {}),
       ...(isClientId(clientId) ? { clientId } : {}),
       ...(daemon ? { daemon } : {}),
+      ...(approval ? { approval } : {}),
     }
     connection.channel!.send({ kind: 'json', value: welcome }).catch(() => {})
   }

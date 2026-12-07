@@ -7,10 +7,10 @@ import {
   type ApprovalSettings,
 } from '@shared/approval'
 import type { Platform } from '@shared/platform'
-import { normalizePath, type AgyAskRule } from '../acp/agy-auto-policy'
+import type { AgyAskRule } from '../acp/agy-auto-policy'
 import { commandSteps, unsafeArgvPrefix, unsafeCommand } from '../command-safety'
 import { SERVICE_NAME } from '../service-name'
-import type { ApprovalFacts, ExtractedCommandFact } from './facts'
+import { buildCanonicalPathFact, type ApprovalFacts, type ExtractedCommandFact } from './facts'
 import {
   evaluateRedlines,
   isStrictlyInSafeTemp,
@@ -168,20 +168,9 @@ const GIT_READ_ONLY_SUBCOMMANDS = new Set([
   'rev-list',
 ])
 
-const PACKAGE_RUNNERS = new Set(['pnpm', 'npm', 'yarn', 'bun'])
-const SAFE_RUNNER_SCRIPTS = new Set([
-  'typecheck',
-  'lint',
-  'format:check',
-  'test',
-  'test:unit',
-  'test:changed',
-  'check',
-  'build',
-])
-const DIRECT_CHECK_RUNNERS = new Set(['tsc', 'eslint', 'vitest', 'jest', 'pytest'])
-
 const READ_ONLY_MODES = new Set(['plan', 'read-only', 'readonly'])
+
+const TRUSTED_BIN_PREFIXES = ['/bin/', '/usr/bin/', '/usr/local/bin/', '/opt/homebrew/bin/']
 
 function commandBase(word: string): string {
   const norm = word.replace(/\\/g, '/')
@@ -189,11 +178,21 @@ function commandBase(word: string): string {
   return base.toLowerCase().replace(/\.exe$/i, '')
 }
 
+/** Ensures the executable is either a bare command name or resides in a standard system bin dir. */
+function hasTrustedExecutableIdentity(word: string): boolean {
+  const norm = word.replace(/\\/g, '/')
+  if (!norm.includes('/')) return true
+  return TRUSTED_BIN_PREFIXES.some((prefix) => norm.startsWith(prefix))
+}
+
 function isReadOnlyGitStep(args: readonly string[]): boolean {
   let idx = 0
   while (idx < args.length && args[idx]!.startsWith('-')) {
     const flag = args[idx]!
-    if (flag === '-C' || flag === '-c' || flag === '--git-dir' || flag === '--work-tree') {
+    // Reject `-c` / `--config-env` because git config overrides (e.g. core.pager, diff.external,
+    // core.fsmonitor) can execute arbitrary commands.
+    if (flag === '-c' || flag.startsWith('-c=') || flag === '--config-env') return false
+    if (flag === '-C' || flag === '--git-dir' || flag === '--work-tree') {
       idx += 2
     } else {
       idx += 1
@@ -202,6 +201,19 @@ function isReadOnlyGitStep(args: readonly string[]): boolean {
   const sub = args[idx]?.toLowerCase()
   const rest = args.slice(idx + 1)
   if (!sub) return false
+  // Reject flags that write output files or spawn external diff/exec helpers.
+  if (
+    rest.some(
+      (a) =>
+        a === '-o' ||
+        a.startsWith('--output') ||
+        a === '--ext-diff' ||
+        a === '--exec' ||
+        a.startsWith('--exec='),
+    )
+  ) {
+    return false
+  }
   if (GIT_READ_ONLY_SUBCOMMANDS.has(sub)) return true
   if (sub === 'branch') {
     return !rest.some(
@@ -217,35 +229,79 @@ function isReadOnlyGitStep(args: readonly string[]): boolean {
     return rest.length === 0 || rest.every((a) => a === '-v' || a === '--verbose' || a === 'show')
   }
   if (sub === 'config') {
-    return rest.some((a) => a === '--get' || a === '--get-all' || a === '--list' || a === '-l')
+    return (
+      rest.some((a) => a === '--get' || a === '--get-all' || a === '--list' || a === '-l') &&
+      !rest.some(
+        (a) =>
+          a === '--unset' ||
+          a === '--unset-all' ||
+          a === '--add' ||
+          a === '--replace-all' ||
+          a === '--edit' ||
+          a === '-e',
+      )
+    )
+  }
+  return false
+}
+
+function hasWriteOrExecFlagForReadOnlyCommand(head: string, args: readonly string[]): boolean {
+  if (head === 'sort') {
+    return args.some(
+      (a) => a === '-o' || a.startsWith('-o') || a === '--output' || a.startsWith('--output='),
+    )
+  }
+  if (head === 'fd' || head === 'fdfind') {
+    return args.some(
+      (a) =>
+        a === '-x' ||
+        a === '-X' ||
+        a === '--exec' ||
+        a === '--exec-batch' ||
+        a.startsWith('--exec='),
+    )
+  }
+  if (head === 'rg' || head === 'grep' || head === 'egrep' || head === 'fgrep') {
+    return args.some((a) => a === '--pre' || a.startsWith('--pre=') || a === '--pre-glob')
+  }
+  if (head === 'tree') {
+    return args.some((a) => a === '-o' || a.startsWith('-o'))
+  }
+  if (head === 'less' || head === 'more') {
+    return args.some(
+      (a) =>
+        a === '-o' ||
+        a === '-O' ||
+        a.startsWith('-o') ||
+        a.startsWith('-O') ||
+        a === '--log-file' ||
+        a.startsWith('--log-file='),
+    )
+  }
+  if (head === 'printf') {
+    return args.some((a) => a === '-v' || a.startsWith('-v'))
+  }
+  if (head === 'env') {
+    // `env VAR=val cmd` executes `cmd`; only bare `env` or `env -0` / `env --null` is read-only.
+    return args.some((a) => a !== '-0' && a !== '--null')
+  }
+  if (head === 'uniq') {
+    // `uniq input output` writes to the second positional argument.
+    const positionals = args.filter((a) => !a.startsWith('-'))
+    return positionals.length > 1
   }
   return false
 }
 
 function isReadOnlyStep(step: readonly string[]): boolean {
   if (step.length === 0) return false
+  if (!hasTrustedExecutableIdentity(step[0]!)) return false
   const head = commandBase(step[0]!)
   const args = step.slice(1)
-  if (READ_ONLY_COMMANDS.has(head)) return true
-  if (head === 'git') return isReadOnlyGitStep(args)
-  return false
-}
-
-function isSafeCheckStep(step: readonly string[]): boolean {
-  if (isReadOnlyStep(step)) return true
-  if (step.length === 0) return false
-  const head = commandBase(step[0]!)
-  const args = step.slice(1)
-  if (DIRECT_CHECK_RUNNERS.has(head)) return true
-  if (head === 'prettier') return args.includes('--check') || args.includes('-c')
-  if (head === 'cargo') return args[0] === 'check' || args[0] === 'test' || args[0] === 'clippy'
-  if (head === 'go') return args[0] === 'test' || args[0] === 'vet'
-  if (PACKAGE_RUNNERS.has(head)) {
-    const first = args[0] === 'run' ? args[1] : args[0]
-    if (!first) return false
-    if (SAFE_RUNNER_SCRIPTS.has(first)) return true
-    if (first === 'vitest' || first === 'tsc' || first === 'eslint') return true
+  if (READ_ONLY_COMMANDS.has(head)) {
+    return !hasWriteOrExecFlagForReadOnlyCommand(head, args)
   }
+  if (head === 'git') return isReadOnlyGitStep(args)
   return false
 }
 
@@ -263,46 +319,51 @@ function matchesUserAllowedPrefixes(
   step: readonly string[],
   allowedPrefixes: readonly (readonly string[])[],
 ): boolean {
+  if (step.length === 0 || !hasTrustedExecutableIdentity(step[0]!)) return false
   return allowedPrefixes.some((prefix) => matchesPrefixWords(step, prefix))
 }
 
 function isSafeCommandFact(
   cmd: ExtractedCommandFact,
   allowedPrefixes: readonly (readonly string[])[],
-  allowCheckRunners: boolean,
 ): boolean {
   if (cmd.parseState !== 'clean' && cmd.parseState !== 'compound_clean') return false
   const steps = cmd.steps ?? (cmd.argv ? [cmd.argv] : null)
   if (!steps || steps.length === 0) return false
   if (unsafeCommand(cmd.raw, cmd.shell)) return false
   return steps.every((step) => {
-    if (allowCheckRunners && isSafeCheckStep(step)) return true
     if (isReadOnlyStep(step)) return true
     return matchesUserAllowedPrefixes(step, allowedPrefixes)
   })
 }
 
-function isSafeTempDeleteCommand(
+async function isSafeTempDeleteCommand(
   cmd: ExtractedCommandFact,
   safeTempRoots: readonly string[],
   safeTempCtx: SafeTempContext,
   platform: Platform,
   homeDir: string,
-): boolean {
+): Promise<boolean> {
   if (cmd.parseState !== 'clean' && cmd.parseState !== 'compound_clean') return false
   const steps = cmd.steps ?? (cmd.argv ? [cmd.argv] : null)
   if (!steps || steps.length === 0) return false
-  return steps.every((step) => {
-    if (step.length === 0) return false
+  for (const step of steps) {
+    if (step.length === 0 || !hasTrustedExecutableIdentity(step[0]!)) return false
     const head = commandBase(step[0]!)
     if (head !== 'rm' && head !== 'rimraf' && head !== 'rmdir') return false
     const targets = step.slice(1).filter((a) => !a.startsWith('-'))
     if (targets.length === 0) return false
-    return targets.every((t) => {
-      const norm = normalizePath(t, cmd.cwd, platform, homeDir)
-      return isStrictlyInSafeTemp(norm, safeTempRoots, safeTempCtx)
-    })
-  })
+    for (const t of targets) {
+      const fact = await buildCanonicalPathFact(t, cmd.cwd, platform, homeDir)
+      if (
+        fact.canonical === null ||
+        !isStrictlyInSafeTemp(fact.canonical, safeTempRoots, safeTempCtx)
+      ) {
+        return false
+      }
+    }
+  }
+  return true
 }
 
 function matchesPattern(pattern: string, facts: ApprovalFacts): boolean {
@@ -488,14 +549,18 @@ export class RuleEngine {
     // Stage 3: Permission Ceiling (plan / read-only / active routineScope / stepScope / botCeiling)
     const ceilingMode = ctx.ceiling.mode?.toLowerCase() ?? null
     const isReadOnlyMode = ceilingMode !== null && READ_ONLY_MODES.has(ceilingMode)
+    const isReadOnlyExec =
+      facts.completeness === 'complete' &&
+      facts.commands.length > 0 &&
+      facts.commands.every((cmd) => isSafeCommandFact(cmd, []))
     const isMutating =
       facts.effectKind === 'write' ||
       facts.effectKind === 'delete' ||
       facts.paths.write.length > 0 ||
       facts.paths.delete.length > 0 ||
       facts.mcp?.unwrappedEffect === 'write' ||
-      (facts.effectKind === 'execute' &&
-        !facts.commands.every((cmd) => isSafeCommandFact(cmd, [], false)))
+      ((facts.effectKind === 'execute' || facts.mcp?.unwrappedEffect === 'execute') &&
+        !isReadOnlyExec)
 
     if (isReadOnlyMode && isMutating) {
       return {
@@ -554,144 +619,152 @@ export class RuleEngine {
       }
     }
 
-    // Stage 5: L1 Deterministic Allowlist
-    // 5a. Kettu built-in safe tools
-    if (
-      KETTU_SAFE_BUILTIN_TOOLS.has(facts.rawToolName) ||
-      (facts.mcp?.canonicalServer === SERVICE_NAME && KETTU_SAFE_BUILTIN_TOOLS.has(facts.mcp.tool))
-    ) {
-      return {
-        kind: 'l1_allow',
-        ruleId: 'l1:kettu_builtin_safe',
-        summaryNote: '内置只读工具',
-        policyVersion,
-      }
-    }
-
-    // 5b. Cross-directory safe read & search (already passed L3 credential checks)
-    if (
-      (facts.effectKind === 'read' || facts.effectKind === 'search') &&
-      facts.paths.write.length === 0 &&
-      facts.paths.delete.length === 0 &&
-      facts.commands.length === 0
-    ) {
-      return {
-        kind: 'l1_allow',
-        ruleId: 'l1:safe_read',
-        summaryNote: '安全只读',
-        policyVersion,
-      }
-    }
-
-    // 5c. Explicitly trusted MCP servers (default includes `agy-fast`)
-    if (facts.mcp && isTrustedMcp(facts, this.settings.trustedMcpServers)) {
-      if (facts.mcp.unwrappedEffect === 'read' || facts.mcp.hints?.readOnlyHint === true) {
+    // Stage 5: L1 Deterministic Allowlist (only when facts are complete)
+    if (facts.completeness === 'complete') {
+      // 5a. Kettu built-in safe tools
+      if (
+        KETTU_SAFE_BUILTIN_TOOLS.has(facts.rawToolName) ||
+        (facts.mcp?.canonicalServer === SERVICE_NAME &&
+          KETTU_SAFE_BUILTIN_TOOLS.has(facts.mcp.tool))
+      ) {
         return {
           kind: 'l1_allow',
-          ruleId: `l1:trusted_mcp:${facts.mcp.canonicalServer}`,
-          summaryNote: '信任 MCP',
+          ruleId: 'l1:kettu_builtin_safe',
+          summaryNote: '内置只读工具',
           policyVersion,
         }
       }
-      if (facts.mcp.unwrappedEffect === 'write') {
-        const allWritesSafe =
-          facts.paths.write.length > 0 &&
-          facts.paths.write.every(
-            (p) =>
-              p.canonical !== null &&
-              isInsideWorkspaceOrAllowed(
-                p.canonical,
-                facts.cwd,
-                ctx.ceiling.additionalDirectories,
-                safeTempRoots,
-                safeTempCtx,
-                platform,
-              ),
-          )
-        const allVerifySafe = facts.commands.every((cmd) =>
-          isSafeCommandFact(cmd, this.compiledPrefixes, true),
-        )
-        if (allWritesSafe && allVerifySafe) {
-          return {
-            kind: 'l1_allow',
-            ruleId: `l1:trusted_mcp_write:${facts.mcp.canonicalServer}`,
-            summaryNote: '信任 MCP',
-            policyVersion,
-          }
-        }
-      } else if (facts.mcp.unwrappedEffect === 'execute') {
-        const allCmdsSafe =
-          facts.commands.length > 0 &&
-          facts.commands.every((cmd) => isSafeCommandFact(cmd, this.compiledPrefixes, true))
-        if (allCmdsSafe) {
-          return {
-            kind: 'l1_allow',
-            ruleId: `l1:trusted_mcp_exec:${facts.mcp.canonicalServer}`,
-            summaryNote: '信任 MCP',
-            policyVersion,
-          }
-        }
-      } else if (
+
+      // 5b. Cross-directory safe read & search (already passed L3 credential checks)
+      if (
+        (facts.effectKind === 'read' || facts.effectKind === 'search') &&
         facts.paths.write.length === 0 &&
         facts.paths.delete.length === 0 &&
         facts.commands.length === 0
       ) {
         return {
           kind: 'l1_allow',
-          ruleId: `l1:trusted_mcp:${facts.mcp.canonicalServer}`,
-          summaryNote: '信任 MCP',
+          ruleId: 'l1:safe_read',
+          summaryNote: '安全只读',
           policyVersion,
         }
       }
-    }
 
-    // 5d. Safe read-only commands & user-whitelisted command prefixes
-    if (
-      facts.effectKind === 'execute' &&
-      facts.commands.length > 0 &&
-      facts.paths.write.length === 0 &&
-      facts.paths.delete.length === 0
-    ) {
-      if (facts.commands.every((cmd) => isSafeCommandFact(cmd, this.compiledPrefixes, false))) {
-        return {
-          kind: 'l1_allow',
-          ruleId: 'l1:safe_command',
-          summaryNote: '安全只读命令',
-          policyVersion,
+      // 5c. Explicitly trusted MCP servers (default includes `agy-fast`).
+      // Known write/execute wrappers are ALWAYS checked by their unwrapped effect; `readOnlyHint`
+      // can never downgrade a known write/execute wrapper or non-read effect, and empty-facts
+      // fallback is intentionally disallowed.
+      if (facts.mcp && isTrustedMcp(facts, this.settings.trustedMcpServers)) {
+        if (facts.mcp.unwrappedEffect === 'write') {
+          const allWritesSafe =
+            facts.paths.write.length > 0 &&
+            facts.paths.write.every(
+              (p) =>
+                p.canonical !== null &&
+                isInsideWorkspaceOrAllowed(
+                  p.canonical,
+                  facts.cwd,
+                  ctx.ceiling.additionalDirectories,
+                  safeTempRoots,
+                  safeTempCtx,
+                  platform,
+                ),
+            )
+          const allVerifySafe = facts.commands.every((cmd) =>
+            isSafeCommandFact(cmd, this.compiledPrefixes),
+          )
+          if (allWritesSafe && allVerifySafe) {
+            return {
+              kind: 'l1_allow',
+              ruleId: `l1:trusted_mcp_write:${facts.mcp.canonicalServer}`,
+              summaryNote: '信任 MCP',
+              policyVersion,
+            }
+          }
+        } else if (facts.mcp.unwrappedEffect === 'execute') {
+          const allCmdsSafe =
+            facts.commands.length > 0 &&
+            facts.commands.every((cmd) => isSafeCommandFact(cmd, this.compiledPrefixes))
+          if (allCmdsSafe) {
+            return {
+              kind: 'l1_allow',
+              ruleId: `l1:trusted_mcp_exec:${facts.mcp.canonicalServer}`,
+              summaryNote: '信任 MCP',
+              policyVersion,
+            }
+          }
+        } else if (
+          facts.mcp.unwrappedEffect === 'read' ||
+          (facts.mcp.hints?.readOnlyHint === true &&
+            facts.effectKind !== 'write' &&
+            facts.effectKind !== 'delete' &&
+            facts.effectKind !== 'execute' &&
+            facts.paths.write.length === 0 &&
+            facts.paths.delete.length === 0 &&
+            facts.commands.length === 0)
+        ) {
+          return {
+            kind: 'l1_allow',
+            ruleId: `l1:trusted_mcp:${facts.mcp.canonicalServer}`,
+            summaryNote: '信任 MCP',
+            policyVersion,
+          }
         }
       }
-      if (
-        facts.commands.every((cmd) =>
-          isSafeTempDeleteCommand(cmd, safeTempRoots, safeTempCtx, platform, homeDir),
-        )
-      ) {
-        return {
-          kind: 'l1_allow',
-          ruleId: 'l1:safe_temp_cleanup',
-          summaryNote: '临时目录',
-          policyVersion,
-        }
-      }
-    }
 
-    // 5e. Safe temporary directory reads, writes, and local deletions
-    if (
-      (facts.effectKind === 'write' || facts.effectKind === 'delete') &&
-      facts.commands.length === 0
-    ) {
-      const targetPaths = [...facts.paths.write, ...facts.paths.delete]
+      // 5d. Safe read-only commands & user-whitelisted command prefixes
       if (
-        targetPaths.length > 0 &&
-        targetPaths.every(
-          (p) =>
-            p.canonical !== null && isStrictlyInSafeTemp(p.canonical, safeTempRoots, safeTempCtx),
-        )
+        facts.effectKind === 'execute' &&
+        facts.commands.length > 0 &&
+        facts.paths.write.length === 0 &&
+        facts.paths.delete.length === 0
       ) {
-        return {
-          kind: 'l1_allow',
-          ruleId: 'l1:safe_temp_dir',
-          summaryNote: '临时目录',
-          policyVersion,
+        if (facts.commands.every((cmd) => isSafeCommandFact(cmd, this.compiledPrefixes))) {
+          return {
+            kind: 'l1_allow',
+            ruleId: 'l1:safe_command',
+            summaryNote: '安全只读命令',
+            policyVersion,
+          }
+        }
+        let allSafeTempDel = true
+        for (const cmd of facts.commands) {
+          if (
+            !(await isSafeTempDeleteCommand(cmd, safeTempRoots, safeTempCtx, platform, homeDir))
+          ) {
+            allSafeTempDel = false
+            break
+          }
+        }
+        if (allSafeTempDel) {
+          return {
+            kind: 'l1_allow',
+            ruleId: 'l1:safe_temp_cleanup',
+            summaryNote: '临时目录',
+            policyVersion,
+          }
+        }
+      }
+
+      // 5e. Safe temporary directory reads, writes, and local deletions
+      if (
+        (facts.effectKind === 'write' || facts.effectKind === 'delete') &&
+        facts.commands.length === 0
+      ) {
+        const targetPaths = [...facts.paths.write, ...facts.paths.delete]
+        if (
+          targetPaths.length > 0 &&
+          targetPaths.every(
+            (p) =>
+              p.canonical !== null && isStrictlyInSafeTemp(p.canonical, safeTempRoots, safeTempCtx),
+          )
+        ) {
+          return {
+            kind: 'l1_allow',
+            ruleId: 'l1:safe_temp_dir',
+            summaryNote: '临时目录',
+            policyVersion,
+          }
         }
       }
     }

@@ -56,7 +56,7 @@ describe('RuleEngine', () => {
     })
     expect((await engine.evaluate(piReadSlices, { ceiling, safeTemp })).kind).toBe('l1_allow')
 
-    // agy-fast apply_edits inside workspace with safe verify
+    // agy-fast apply_edits inside workspace with read-only verify
     const agyApplySafe = await buildApprovalFacts({
       harness: 'antigravity',
       agentId: 'antigravity',
@@ -66,11 +66,11 @@ describe('RuleEngine', () => {
       rawToolName: 'mcp_agy-fast_fast_apply_edits',
       effectKind: 'mcp',
       cwd: dir,
-      rawArgs: { cwd: dir, edits: [{ path: 'src/app.ts' }], verify: 'pnpm typecheck' },
+      rawArgs: { cwd: dir, edits: [{ path: 'src/app.ts' }], verify: 'git status' },
     })
     expect((await engine.evaluate(agyApplySafe, { ceiling, safeTemp })).kind).toBe('l1_allow')
 
-    // agy-fast run_checks running pnpm typecheck
+    // agy-fast run_checks running read-only command
     const agyRunChecks = await buildApprovalFacts({
       harness: 'antigravity',
       agentId: 'antigravity',
@@ -80,9 +80,25 @@ describe('RuleEngine', () => {
       rawToolName: 'mcp_agy-fast_fast_run_checks',
       effectKind: 'mcp',
       cwd: dir,
-      rawArgs: { cwd: dir, commands: [{ command: 'pnpm typecheck' }] },
+      rawArgs: { cwd: dir, commands: [{ command: 'git status' }] },
     })
     expect((await engine.evaluate(agyRunChecks, { ceiling, safeTemp })).kind).toBe('l1_allow')
+
+    // agy-fast run_checks running project script (pnpm typecheck) is treated as execute, not L1 read-only
+    const agyRunProjectScript = await buildApprovalFacts({
+      harness: 'antigravity',
+      agentId: 'antigravity',
+      sessionId: 's1',
+      origin: 'user',
+      toolCallId: 'tc4b',
+      rawToolName: 'mcp_agy-fast_fast_run_checks',
+      effectKind: 'mcp',
+      cwd: dir,
+      rawArgs: { cwd: dir, commands: [{ command: 'pnpm typecheck' }] },
+    })
+    expect((await engine.evaluate(agyRunProjectScript, { ceiling, safeTemp })).kind).toBe(
+      'no_match',
+    )
 
     // Cross-directory safe read
     const crossDirRead = await buildApprovalFacts({

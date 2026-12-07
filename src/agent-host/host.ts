@@ -2796,8 +2796,8 @@ export class AgentHost {
             log('warn', `Failed to settle Bot work permission ${requestId}: ${String(error)}`)
           })
       },
-      botWorkRequestAnswered: (mainSessionId, requestId, answer, device) =>
-        this.bots.answerEscalatedWorkRequest(mainSessionId, requestId, answer, device),
+      botWorkRequestAnswered: (mainSessionId, requestId, answer, device, actor) =>
+        this.bots.answerEscalatedWorkRequest(mainSessionId, requestId, answer, device, actor),
       showingPorts: (sessionId) => this.bots?.showingPortsForMainSession(sessionId) ?? [],
       onUserPrompt: (sessionId) => this.bots?.onMainUserMessage(sessionId),
       task: taskHooks,

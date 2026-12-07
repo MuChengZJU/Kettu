@@ -192,6 +192,7 @@ import {
   inWholeFile,
   onAgyOwnFiles,
   throughGateway,
+  toolName as agyToolName,
   type AgyAutoAllow,
 } from './agy-tools'
 import { fromCodeMode } from './code-mode'
@@ -767,6 +768,7 @@ export class AcpConnection implements AgentConnection {
         const approvalManaged = target.isApprovalManaged?.() === true
         let agyDecision: ReturnType<typeof evaluateAgyPermission> | null = null
         let agyGrants: AgySessionGrants | undefined
+        let agyAskRules: Awaited<ReturnType<AgyUserAskRules['read']>> | undefined
         let adapterCandidate: AdapterCandidate | undefined
 
         if (this.agy) {
@@ -778,9 +780,7 @@ export class AcpConnection implements AgentConnection {
           const fullAccess = access?.full === true || access?.pending === FULL_ACCESS
           const autoMode = !fullAccess && this.agyMode(ctx.params.sessionId) === AUTO_MODE
           agyGrants = this.agyGrantsOf(rootId)
-          const userAskRules = autoMode
-            ? await this.agyUserAskRules.read(this.hooks.home)
-            : undefined
+          agyAskRules = await this.agyUserAskRules.read(this.hooks.home)
           agyDecision = fullAccess
             ? { action: 'allow', source: 'always' }
             : evaluateAgyPermission(asked, {
@@ -788,7 +788,7 @@ export class AcpConnection implements AgentConnection {
                 autoMode,
                 allowed: this.autoAllowed.get(ctx.params.sessionId),
                 sessionGrants: agyGrants,
-                userAskRules,
+                userAskRules: agyAskRules,
                 agentHome: this.hooks.home,
                 agyAppDataDir: this.agyAppDataDirs.get(rootId),
               })
@@ -846,6 +846,7 @@ export class AcpConnection implements AgentConnection {
                   ? (asked._meta as Record<string, unknown>)
                   : null
               const rawToolName =
+                (this.agy ? agyToolName(asked) : null) ||
                 (typeof rawMeta?.toolName === 'string' && rawMeta.toolName) ||
                 (typeof asked.title === 'string' && asked.title) ||
                 'tool'
@@ -956,6 +957,7 @@ export class AcpConnection implements AgentConnection {
                 : {}),
               ...(approvalFacts ? { facts: approvalFacts } : {}),
               ...(adapterCandidate ? { adapterCandidate } : {}),
+              ...(agyAskRules && agyAskRules.length > 0 ? { agyUserAskRules: agyAskRules } : {}),
             },
             ctx.signal,
           )

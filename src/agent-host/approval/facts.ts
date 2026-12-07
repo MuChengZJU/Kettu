@@ -421,93 +421,177 @@ function extractMcpWrappedPayload(
   readPaths: { raw: string; baseCwd: string | null }[]
   writePaths: { raw: string; baseCwd: string | null }[]
   commands: { cmd: string; baseCwd: string | null }[]
+  complete: boolean
 } {
   const readPaths: { raw: string; baseCwd: string | null }[] = []
   const writePaths: { raw: string; baseCwd: string | null }[] = []
   const commands: { cmd: string; baseCwd: string | null }[] = []
-  if (!args) return { readPaths, writePaths, commands }
 
+  const isKnownAgyFast = mcp.canonicalServer === 'agy-fast' && AGY_FAST_ALL_TOOLS.has(mcp.tool)
+  const isTerminalRun = mcp.canonicalServer === SERVICE_NAME && mcp.tool === 'terminal_run'
+  if (!args) {
+    if (isKnownAgyFast) {
+      const unwrappedEffect = AGY_FAST_READ_TOOLS.has(mcp.tool)
+        ? 'read'
+        : AGY_FAST_WRITE_TOOLS.has(mcp.tool)
+          ? 'write'
+          : 'execute'
+      return { unwrappedEffect, readPaths, writePaths, commands, complete: false }
+    }
+    if (isTerminalRun) {
+      return { unwrappedEffect: 'execute', readPaths, writePaths, commands, complete: false }
+    }
+    return { readPaths, writePaths, commands, complete: true }
+  }
+
+  let complete = true
+  if (args.cwd !== undefined && !asString(args.cwd)) {
+    complete = false
+  }
   const baseCwd = asString(args.cwd) ?? sessionCwd
 
   if (mcp.canonicalServer === 'agy-fast') {
     if (AGY_FAST_READ_TOOLS.has(mcp.tool)) {
-      if (Array.isArray(args.paths)) {
-        for (const p of args.paths) {
-          const s = asString(p)
-          if (s) readPaths.push({ raw: s, baseCwd })
+      let sawPayloadField = false
+      if (args.paths !== undefined) {
+        sawPayloadField = true
+        if (!Array.isArray(args.paths) || args.paths.length === 0) {
+          complete = false
+        } else {
+          for (const p of args.paths) {
+            const s = asString(p)
+            if (s) readPaths.push({ raw: s, baseCwd })
+            else complete = false
+          }
         }
       }
-      if (Array.isArray(args.outlines)) {
-        for (const p of args.outlines) {
-          const s = asString(p)
-          if (s) readPaths.push({ raw: s, baseCwd })
+      if (args.outlines !== undefined) {
+        sawPayloadField = true
+        if (!Array.isArray(args.outlines)) {
+          complete = false
+        } else {
+          for (const p of args.outlines) {
+            const s = asString(p)
+            if (s) readPaths.push({ raw: s, baseCwd })
+            else complete = false
+          }
         }
       }
-      if (Array.isArray(args.slices)) {
-        for (const slice of args.slices) {
-          const rec = asRecord(slice)
-          const s = asString(rec?.path)
-          if (s) readPaths.push({ raw: s, baseCwd })
+      if (args.slices !== undefined) {
+        sawPayloadField = true
+        if (!Array.isArray(args.slices)) {
+          complete = false
+        } else {
+          for (const slice of args.slices) {
+            const rec = asRecord(slice)
+            const s = asString(rec?.path)
+            if (s) readPaths.push({ raw: s, baseCwd })
+            else complete = false
+          }
         }
       }
-      if (Array.isArray(args.lineRanges)) {
-        for (const lr of args.lineRanges) {
-          const s = asString(lr)
-          if (!s) continue
-          const colon = s.lastIndexOf(':')
-          const filePath = colon > 1 ? s.slice(0, colon) : s
-          if (filePath) readPaths.push({ raw: filePath, baseCwd })
+      if (args.lineRanges !== undefined) {
+        sawPayloadField = true
+        if (!Array.isArray(args.lineRanges)) {
+          complete = false
+        } else {
+          for (const lr of args.lineRanges) {
+            const s = asString(lr)
+            if (!s) {
+              complete = false
+              continue
+            }
+            const colon = s.lastIndexOf(':')
+            const filePath = colon > 1 ? s.slice(0, colon) : s
+            if (filePath) readPaths.push({ raw: filePath, baseCwd })
+            else complete = false
+          }
         }
       }
-      if (Array.isArray(args.queries)) {
-        for (const q of args.queries) {
-          const rec = asRecord(q)
-          const s = asString(rec?.path)
-          if (s) readPaths.push({ raw: s, baseCwd })
+      if (args.queries !== undefined) {
+        sawPayloadField = true
+        if (!Array.isArray(args.queries) || args.queries.length === 0) {
+          complete = false
+        } else {
+          for (const q of args.queries) {
+            const rec = asRecord(q)
+            if (!rec || !asString(rec.type) || !asString(rec.pattern)) {
+              complete = false
+              continue
+            }
+            if (rec.path !== undefined) {
+              const s = asString(rec.path)
+              if (s) readPaths.push({ raw: s, baseCwd })
+              else complete = false
+            }
+          }
         }
       }
-      return { unwrappedEffect: 'read', readPaths, writePaths, commands }
+      if (!sawPayloadField) complete = false
+      return { unwrappedEffect: 'read', readPaths, writePaths, commands, complete }
     }
 
     if (AGY_FAST_WRITE_TOOLS.has(mcp.tool)) {
-      if (Array.isArray(args.edits)) {
+      if (!Array.isArray(args.edits) || args.edits.length === 0) {
+        complete = false
+      } else {
         for (const edit of args.edits) {
           const rec = asRecord(edit)
           const s = asString(rec?.path)
           if (s) writePaths.push({ raw: s, baseCwd })
+          else complete = false
         }
       }
-      const verify = asString(args.verify)
-      if (verify) {
-        commands.push({ cmd: verify, baseCwd })
+      if (args.verify !== undefined) {
+        const verify = asString(args.verify)
+        if (verify) {
+          commands.push({ cmd: verify, baseCwd })
+        } else {
+          complete = false
+        }
       }
-      return { unwrappedEffect: 'write', readPaths, writePaths, commands }
+      return { unwrappedEffect: 'write', readPaths, writePaths, commands, complete }
     }
 
     if (AGY_FAST_EXEC_TOOLS.has(mcp.tool)) {
-      if (Array.isArray(args.commands)) {
+      if (!Array.isArray(args.commands) || args.commands.length === 0) {
+        complete = false
+      } else {
         for (const item of args.commands) {
-          if (typeof item === 'string' && item.trim()) {
-            commands.push({ cmd: item.trim(), baseCwd })
+          if (typeof item === 'string') {
+            if (item.trim()) {
+              commands.push({ cmd: item.trim(), baseCwd })
+            } else {
+              complete = false
+            }
           } else {
             const rec = asRecord(item)
             const cmd = asString(rec?.command)
-            const cmdCwd = asString(rec?.cwd) ?? baseCwd
-            if (cmd) commands.push({ cmd, baseCwd: cmdCwd })
+            if (!rec || !cmd) {
+              complete = false
+              continue
+            }
+            if (rec.cwd !== undefined && !asString(rec.cwd)) {
+              complete = false
+              continue
+            }
+            const cmdCwd = asString(rec.cwd) ?? baseCwd
+            commands.push({ cmd, baseCwd: cmdCwd })
           }
         }
       }
-      return { unwrappedEffect: 'execute', readPaths, writePaths, commands }
+      return { unwrappedEffect: 'execute', readPaths, writePaths, commands, complete }
     }
   }
 
-  if (mcp.canonicalServer === SERVICE_NAME && mcp.tool === 'terminal_run') {
+  if (isTerminalRun) {
     const cmd = asString(args.command)
     if (cmd) commands.push({ cmd, baseCwd })
-    return { unwrappedEffect: 'execute', readPaths, writePaths, commands }
+    else complete = false
+    return { unwrappedEffect: 'execute', readPaths, writePaths, commands, complete }
   }
 
-  return { readPaths, writePaths, commands }
+  return { readPaths, writePaths, commands, complete: true }
 }
 
 export interface BuildApprovalFactsInput {
@@ -564,10 +648,15 @@ export async function buildApprovalFacts(input: BuildApprovalFactsInput): Promis
     input.commands ?? []
   ).map((cmd) => ({ cmd, baseCwd: cwd }))
 
+  let completeness: FactsCompleteness = input.completeness ?? 'complete'
+
   if (mcp) {
     const unwrapped = extractMcpWrappedPayload(mcp, input.rawArgs ?? null, cwd)
     if (unwrapped.unwrappedEffect) {
       mcp = { ...mcp, unwrappedEffect: unwrapped.unwrappedEffect }
+    }
+    if (!unwrapped.complete && completeness === 'complete') {
+      completeness = 'partial'
     }
     readPathInputs.push(...unwrapped.readPaths)
     writePathInputs.push(...unwrapped.writePaths)
@@ -622,7 +711,7 @@ export async function buildApprovalFacts(input: BuildApprovalFactsInput): Promis
     urls,
     mcp,
     ...(input.upstreamRisk ? { upstreamRisk: input.upstreamRisk } : {}),
-    completeness: input.completeness ?? 'complete',
+    completeness,
   }
 
   return deepFreeze(facts)

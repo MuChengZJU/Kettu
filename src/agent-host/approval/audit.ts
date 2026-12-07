@@ -69,14 +69,17 @@ const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024 // 10 MiB
 const DEFAULT_MAX_ROTATED_FILES = 5
 const MAX_FIELD_LEN = 1024
 
-const BEARER_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/-]{6,}=*/gi
+const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{6,}=*/gi
 const OPENAI_KEY_RE = /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{8,}\b/g
 const GITHUB_TOKEN_RE = /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}\b/g
 const GITHUB_PAT_RE = /\bgithub_pat_[A-Za-z0-9_]{10,}\b/g
 const AWS_KEY_RE = /\bAKIA[0-9A-Z]{16}\b/g
+const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g
 const URL_CREDS_RE = /([a-z][a-z0-9+.-]*:\/\/)([^:@/\s]+):([^@/\s]+)@/gi
 const ENV_SECRET_RE =
   /\b([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)[A-Z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s;&|]+)/gi
+const CLI_SECRET_FLAG_RE =
+  /(--?(?:token|api[-_]?key|secret|password|passwd|auth|header|user|u|H)\b[=\s]+)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/gi
 
 /** Redacts common secrets, tokens, and credentials from strings before audit persistence. */
 export function redactSecrets(input: string): string {
@@ -86,8 +89,10 @@ export function redactSecrets(input: string): string {
     .replace(GITHUB_TOKEN_RE, '[REDACTED_TOKEN]')
     .replace(GITHUB_PAT_RE, '[REDACTED_TOKEN]')
     .replace(AWS_KEY_RE, '[REDACTED_AWS_KEY]')
+    .replace(JWT_RE, '[REDACTED_JWT]')
     .replace(URL_CREDS_RE, '$1[REDACTED]@')
     .replace(ENV_SECRET_RE, '$1=[REDACTED]')
+    .replace(CLI_SECRET_FLAG_RE, '$1[REDACTED]')
 }
 
 function stripControlChars(input: string): string {
@@ -136,13 +141,17 @@ function createFsAuditWriter(): AuditWriter {
       }
     },
     async rotate(basePath: string, maxFiles: number): Promise<void> {
-      const keepBackups = Math.max(1, maxFiles - 1)
-      // Delete oldest backup if present
-      await unlink(`${basePath}.${keepBackups}`).catch(() => {})
-      for (let i = keepBackups - 1; i >= 1; i--) {
-        await rename(`${basePath}.${i}`, `${basePath}.${i + 1}`).catch(() => {})
+      const ignoreMissing = (err: unknown): void => {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return
+        throw err
       }
-      await rename(basePath, `${basePath}.1`).catch(() => {})
+      const keepBackups = Math.max(1, maxFiles - 1)
+      // Delete oldest backup if present; propagate real filesystem failures so circuit breaker trips.
+      await unlink(`${basePath}.${keepBackups}`).catch(ignoreMissing)
+      for (let i = keepBackups - 1; i >= 1; i--) {
+        await rename(`${basePath}.${i}`, `${basePath}.${i + 1}`).catch(ignoreMissing)
+      }
+      await rename(basePath, `${basePath}.1`).catch(ignoreMissing)
     },
     async readTail(filePath: string): Promise<string> {
       try {

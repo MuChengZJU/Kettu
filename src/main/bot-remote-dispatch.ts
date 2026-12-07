@@ -86,7 +86,7 @@ export async function listRemoteBotTargets(params: {
         self: false,
         projects,
         agents,
-        approvalManaged: remoteHostSupportsApprovalEngine(h),
+        approvalManaged: remoteHostHasManagedApproval(h),
         load: { cpuPct: null, memPct: null, workingSessions },
       }
     }),
@@ -101,12 +101,29 @@ export function remoteHostSupportsSessionScope(host: HostStatus | undefined): bo
   )
 }
 
-/** Whether the connected remote host advertises unified approval interceptor support. */
+/** Whether the connected remote host advertises unified approval interceptor protocol support. */
 export function remoteHostSupportsApprovalEngine(host: HostStatus | undefined): boolean {
   return (
     host?.connection.state === 'online' &&
     host.connection.features?.includes(APPROVAL_ENGINE_FEATURE) === true
   )
+}
+
+/**
+ * Whether the connected remote host is actively enforcing the unified approval interceptor
+ * (optionally checked for a specific harness). Distinguishes protocol support from live config.
+ */
+export function remoteHostHasManagedApproval(
+  host: HostStatus | undefined,
+  harness?: string,
+): boolean {
+  if (!remoteHostSupportsApprovalEngine(host)) return false
+  if (host?.connection.state !== 'online') return false
+  const approval = host.connection.approval
+  if (!approval) return false
+  if (!approval.enabled) return false
+  if (harness) return approval.managedHarnesses.includes(harness as never)
+  return approval.managedHarnesses.length > 0
 }
 
 /**

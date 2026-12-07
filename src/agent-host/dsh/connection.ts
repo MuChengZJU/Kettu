@@ -43,7 +43,7 @@ import {
   type ApprovalEffectKind,
 } from '../approval/facts'
 import type { AdapterCandidate } from '../approval/rules'
-import { SessionMapper, tokenTotals } from './mapper'
+import { dshShellOf, SessionMapper, SHELL_TOOLS, tokenTotals } from './mapper'
 import {
   CONFIG,
   DEFAULT_LEVEL,
@@ -1302,10 +1302,11 @@ export class DshConnection implements AgentConnection {
     const approvalManaged = target.isApprovalManaged?.() === true
     const mapper = this.children.get(params.sessionId)?.mapper ?? session.mapper
     const call = mapper.call(params.callId)
+    const rawToolName = call?.name ?? 'unknown'
+    const explicitShell = dshShellOf(rawToolName)
     const approvalFacts = approvalManaged
       ? await (async () => {
           const meta = target.approvalMeta?.()
-          const rawToolName = call?.name ?? 'unknown'
           const effectKind: ApprovalEffectKind = rawToolName.startsWith('mcp__')
             ? 'mcp'
             : rawToolName === 'read_file' || rawToolName === 'read'
@@ -1317,7 +1318,7 @@ export class DshConnection implements AgentConnection {
                     rawToolName === 'write' ||
                     rawToolName === 'edit'
                   ? 'write'
-                  : rawToolName === 'bash' ||
+                  : SHELL_TOOLS.has(rawToolName) ||
                       rawToolName === 'shell' ||
                       rawToolName === 'run_command'
                     ? 'execute'
@@ -1337,6 +1338,7 @@ export class DshConnection implements AgentConnection {
             effectKind,
             cwd: session.cwd,
             platform: process.platform as Platform,
+            ...(explicitShell ? { shell: explicitShell } : {}),
             rawArgs: call?.args ?? null,
             ...signals,
             completeness: !call || !call.argsValid ? 'unparseable' : 'complete',
@@ -1355,6 +1357,7 @@ export class DshConnection implements AgentConnection {
         { id: OPTION.allow, name: t('permission.allowOnce'), kind: 'allow_once' as const },
         { id: OPTION.reject, name: t('dsh.permission.reject'), kind: 'reject_once' as const },
       ],
+      ...(explicitShell ? { shell: explicitShell } : {}),
       ...(approvalFacts ? { facts: approvalFacts } : {}),
       ...(adapterCandidate ? { adapterCandidate } : {}),
     }

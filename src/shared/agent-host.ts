@@ -2820,7 +2820,7 @@ export interface HostContract {
       note?: string
       answers?: QuestionAnswer[]
       values?: FormValues
-      actor?: 'user' | 'bot'
+      actor?: 'user' | 'bot' | 'relay'
       answeredByDevice?: FromDevice
     }
     result: { permissionResult: NonNullable<ToolEntry['permissionResult']> }

@@ -33,6 +33,8 @@ export const PERMISSION_GATE_VARIABLE = 'KETTU_PERMISSION_GATE'
 export const PERMISSION_NONCE_VARIABLE = 'KETTU_PERMISSION_NONCE'
 /** JSON list of exact tool names auto-allowed by the gate when invoked at top level. */
 export const PERMISSION_AUTO_ALLOW_VARIABLE = 'KETTU_PERMISSION_AUTO_ALLOW'
+/** Set when the session is managed by Kettu's unified approval engine (disables extension early-return). */
+export const PERMISSION_MANAGED_VARIABLE = 'KETTU_PERMISSION_MANAGED'
 /** Internal confirm dialog title reserved for Kettu's tool permission gate. */
 export const PERMISSION_TITLE = '__kettu_permission__'
 
@@ -183,6 +185,7 @@ export default function kettu(pi) {
     treeNav: env.${NAVIGATE_VARIABLE} === '1',
     treeNavSent: false,
     permissionGate: env.${PERMISSION_GATE_VARIABLE} === '1',
+    approvalManaged: env.${PERMISSION_MANAGED_VARIABLE} === '1',
     permissionNonce: typeof env.${PERMISSION_NONCE_VARIABLE} === 'string' ? env.${PERMISSION_NONCE_VARIABLE} : '',
     autoAllow: new Set(
       parse(env.${PERMISSION_AUTO_ALLOW_VARIABLE}).filter((name) => typeof name === 'string'),
@@ -193,6 +196,7 @@ export default function kettu(pi) {
   delete env.${SCOPE_VARIABLE}
   delete env.${NAVIGATE_VARIABLE}
   delete env.${PERMISSION_GATE_VARIABLE}
+  delete env.${PERMISSION_MANAGED_VARIABLE}
   delete env.${PERMISSION_NONCE_VARIABLE}
   delete env.${PERMISSION_AUTO_ALLOW_VARIABLE}
   if (held.permissionGate && typeof pi.on === 'function') {
@@ -202,7 +206,7 @@ export default function kettu(pi) {
         typeof event?.parentToolCallId === 'string' && event.parentToolCallId !== ''
           ? event.parentToolCallId
           : null
-      if (!parentToolCallId && toolName !== '' && held.autoAllow.has(toolName)) {
+      if (!held.approvalManaged && !parentToolCallId && toolName !== '' && held.autoAllow.has(toolName)) {
         return undefined
       }
       if (!held.permissionNonce || !ctx?.hasUI || typeof ctx?.ui?.confirm !== 'function') {

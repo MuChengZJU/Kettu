@@ -15,6 +15,7 @@ import {
   deleteRemoteBotSession,
   dispatchRemoteBotSession,
   listRemoteBotTargets,
+  remoteHostHasManagedApproval,
   remoteHostSupportsApprovalEngine,
   respondRemoteBotPermission,
   stopRemoteBotSession,
@@ -666,5 +667,47 @@ describe('respondRemoteBotPermission mixed-version compatibility', () => {
       actor: 'user',
       answeredByDevice: { id: 'dev-1', name: 'MacBook' },
     })
+  })
+
+  it('distinguishes protocol support from live managed approval status (P1-3)', () => {
+    const featureOnly = makeHost([LOAD_FEATURE, APPROVAL_ENGINE_FEATURE])
+    expect(remoteHostSupportsApprovalEngine(featureOnly)).toBe(true)
+    expect(remoteHostHasManagedApproval(featureOnly)).toBe(false)
+
+    const disabledHost: HostStatus = {
+      ...featureOnly,
+      connection: {
+        ...featureOnly.connection,
+        state: 'online',
+        address: { host: '10.0.0.2', port: 9123 },
+        features: [LOAD_FEATURE, APPROVAL_ENGINE_FEATURE],
+        approval: {
+          version: 1,
+          enabled: false,
+          policyVersion: 2,
+          managedHarnesses: ['pi', 'antigravity'],
+        },
+      },
+    }
+    expect(remoteHostHasManagedApproval(disabledHost)).toBe(false)
+
+    const partialHost: HostStatus = {
+      ...disabledHost,
+      connection: {
+        ...disabledHost.connection,
+        state: 'online',
+        address: { host: '10.0.0.2', port: 9123 },
+        features: [LOAD_FEATURE, APPROVAL_ENGINE_FEATURE],
+        approval: {
+          version: 1,
+          enabled: true,
+          policyVersion: 3,
+          managedHarnesses: ['pi'],
+        },
+      },
+    }
+    expect(remoteHostHasManagedApproval(partialHost)).toBe(true)
+    expect(remoteHostHasManagedApproval(partialHost, 'pi')).toBe(true)
+    expect(remoteHostHasManagedApproval(partialHost, 'antigravity')).toBe(false)
   })
 })

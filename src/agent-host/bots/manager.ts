@@ -503,7 +503,7 @@ export interface BotSessionBridge {
     requestId: string,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
-    actor?: 'user' | 'bot',
+    actor?: 'user' | 'bot' | 'relay',
   ): Promise<NonNullable<ToolEntry['permissionResult']>>
   /** Lists currently pending permission snapshots on a local Bot work session. */
   pendingWorkPermissions?(workSessionId: string): BotWorkPermissionSnapshot[]
@@ -1237,7 +1237,12 @@ export class BotManager {
   /** Answers given to work that gave its slot up, held until it has a slot again, by request ID. */
   private readonly heldAnswers = new Map<
     string,
-    { requestId: string; answer: BotWorkPermissionAnswer; device?: FromDevice }
+    {
+      requestId: string
+      answer: BotWorkPermissionAnswer
+      actor: 'user' | 'bot' | 'relay'
+      device?: FromDevice
+    }
   >()
   /** Bot memories outside sessions proposed, per Bot, until the user answers them. */
   private readonly memoryProposals = new WatchedMap<string, BotMemoryProposal[]>(() =>
@@ -2639,7 +2644,12 @@ export class BotManager {
       this.emitRequest(request)
       await this.emitBotChanged(this.bots.get(bot.id) ?? bot)
       try {
-        const result = await this.forwardWorkPermissionAnswer(tracked, held.answer, held.device)
+        const result = await this.forwardWorkPermissionAnswer(
+          tracked,
+          held.answer,
+          held.device,
+          held.actor,
+        )
         await this.onWorkPermissionSettled(tracked.workSessionId, held.requestId, result)
       } catch (error) {
         this.deps.log(
@@ -3865,12 +3875,23 @@ export class BotManager {
     requestId: string,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
+    actor: 'user' | 'bot' | 'relay' = 'user',
   ): Promise<NonNullable<ToolEntry['permissionResult']>> {
     await this.load()
     const tracked = this.escalatedByRequestId.get(requestId)
     const bot = tracked ? this.bots.get(tracked.botId) : undefined
     if (!tracked || !bot || tracked.escalatedSessionId !== chatSessionId) {
       throw notFound(t('session.waiting.permission.gone'))
+    }
+    if ('optionId' in answer) {
+      const opt = tracked.snapshot.permission.options.find((o) => o.id === answer.optionId)
+      const isAllow = opt?.kind === 'allow_once' || opt?.kind === 'allow_always'
+      if (tracked.snapshot.permission.manualOnce === true && isAllow && actor !== 'user') {
+        throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+      }
+      if (tracked.snapshot.permission.manualOnce === true && opt?.kind === 'allow_always') {
+        throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+      }
     }
     const req = this.requests.get(tracked.botRequestId)
     if (req && isReleased(req)) {
@@ -3885,7 +3906,12 @@ export class BotManager {
           ...(answer.note ? { note: answer.note } : {}),
           ...(device ? { device } : {}),
         }
-        this.heldAnswers.set(req.id, { requestId, answer, ...(device ? { device } : {}) })
+        this.heldAnswers.set(req.id, {
+          requestId,
+          answer,
+          actor,
+          ...(device ? { device } : {}),
+        })
         this.deps.sessions.settleBotWorkRequestEntry?.(chatSessionId, requestId, result)
         if (req.status !== 'queued') await this.queueAgain(bot, req)
         return result
@@ -3897,7 +3923,7 @@ export class BotManager {
       await this.persistRequests()
       this.emitRequest(req)
     }
-    const result = await this.forwardWorkPermissionAnswer(tracked, answer, device, 'user')
+    const result = await this.forwardWorkPermissionAnswer(tracked, answer, device, actor)
     await this.onWorkPermissionSettled(tracked.workSessionId, requestId, result)
     return result
   }
@@ -4085,7 +4111,7 @@ export class BotManager {
     tracked: TrackedWorkPermission,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
-    actor: 'user' | 'bot' = 'bot',
+    actor: 'user' | 'bot' | 'relay' = 'bot',
   ): Promise<NonNullable<ToolEntry['permissionResult']>> {
     if (tracked.targetHostId === null) {
       if (!this.deps.sessions.respondWorkPermission) {

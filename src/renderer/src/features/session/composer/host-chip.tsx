@@ -15,7 +15,10 @@ export function HostChip({ hostId }: { hostId: string | null }) {
   const unupgradedRemote =
     hostId !== null &&
     remoteHost?.connection.state === 'online' &&
-    !remoteHost.connection.features?.includes(APPROVAL_ENGINE_FEATURE)
+    (!remoteHost.connection.features?.includes(APPROVAL_ENGINE_FEATURE) ||
+      (remoteHost.connection.approval !== undefined &&
+        (!remoteHost.connection.approval.enabled ||
+          remoteHost.connection.approval.managedHarnesses.length === 0)))
   if (!host.name) return null
   return (
     <>

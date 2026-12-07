@@ -2,11 +2,11 @@
 // Chinese explanation generation, and Step 3 L2 DecisionProvider hook.
 
 import { createHash } from 'node:crypto'
-import type { ApprovalSettings, RedlineCode } from '@shared/approval'
+import type { ApprovalAnswerActor, ApprovalSettings, RedlineCode } from '@shared/approval'
 import { KETTU_ALLOW_SESSION_OPTION_ID } from '@shared/permission-modes'
 import type { PermissionOption } from '@shared/thread'
 import { SESSION_ALLOW_OPTION_ID, type AgyAskRule } from '../acp/agy-auto-policy'
-import type { ApprovalAuditLog } from './audit'
+import { redactSecrets, type ApprovalAuditLog } from './audit'
 import { formatApprovalExplanation } from './explainer'
 import type { ApprovalFacts } from './facts'
 import type { SafeTempContext } from './redlines'
@@ -64,6 +64,8 @@ export type EngineEvaluation =
   | {
       readonly kind: 'ask_user'
       readonly manualOnce: boolean
+      readonly allowBatchAutoResolve: boolean
+      readonly allowedActors: readonly ApprovalAnswerActor[]
       readonly risk: 'safe' | 'risky' | 'destructive'
       readonly ruleId: string
       readonly redlineCode?: RedlineCode
@@ -111,12 +113,48 @@ function pickRejectOnceOption(options: readonly PermissionOption[]): string | nu
   )
 }
 
+const USER_ONLY_ACTORS: readonly ApprovalAnswerActor[] = ['user']
+const ALL_SETTLEMENT_ACTORS: readonly ApprovalAnswerActor[] = [
+  'user',
+  'relay',
+  'bot',
+  'batch_full_access',
+  'batch_session_gate',
+]
+
+function summarizeCommandTarget(cmd: ApprovalFacts['commands'][number]): string {
+  const steps = cmd.steps ?? (cmd.argv ? [cmd.argv] : null)
+  if (steps && steps.length > 0) {
+    const parts = steps.slice(0, 3).map((step) => {
+      const exe = step[0] ?? 'cmd'
+      const sub = step[1] && !step[1].startsWith('-') && !step[1].includes('=') ? step[1] : null
+      const argCount = Math.max(0, step.length - 1)
+      return sub ? `${exe} ${sub} (${argCount} args)` : `${exe} (${argCount} args)`
+    })
+    const suffix = steps.length > 3 ? ` +${steps.length - 3} steps` : ''
+    return redactSecrets(`${parts.join(' | ')}${suffix}`)
+  }
+  const firstToken = cmd.raw.trim().split(/\s+/)[0] ?? 'command'
+  return redactSecrets(`${firstToken} (${cmd.parseState})`)
+}
+
+export function summarizeApprovalTarget(facts: ApprovalFacts): string {
+  return primaryTargetOf(facts)
+}
+
 function primaryTargetOf(facts: ApprovalFacts): string {
-  if (facts.commands.length > 0) return facts.commands[0]!.raw
-  if (facts.paths.delete.length > 0) return facts.paths.delete[0]!.raw
-  if (facts.paths.write.length > 0) return facts.paths.write[0]!.raw
-  if (facts.paths.read.length > 0) return facts.paths.read[0]!.raw
-  if (facts.urls.length > 0) return facts.urls[0]!
+  if (facts.commands.length > 0) return summarizeCommandTarget(facts.commands[0]!)
+  if (facts.paths.delete.length > 0) return redactSecrets(facts.paths.delete[0]!.raw)
+  if (facts.paths.write.length > 0) return redactSecrets(facts.paths.write[0]!.raw)
+  if (facts.paths.read.length > 0) return redactSecrets(facts.paths.read[0]!.raw)
+  if (facts.urls.length > 0) {
+    try {
+      const parsed = new URL(facts.urls[0]!)
+      return `${parsed.protocol}//${parsed.host}${parsed.pathname}`
+    } catch {
+      return redactSecrets(facts.urls[0]!)
+    }
+  }
   if (facts.mcp) return `${facts.mcp.canonicalServer}/${facts.mcp.tool}`
   return facts.rawToolName
 }
@@ -287,6 +325,8 @@ export class ApprovalEngine {
       return {
         kind: 'ask_user',
         manualOnce: true,
+        allowBatchAutoResolve: false,
+        allowedActors: USER_ONLY_ACTORS,
         risk: 'destructive',
         ruleId: verdict.ruleId,
         redlineCode: verdict.redline.code,
@@ -344,10 +384,12 @@ export class ApprovalEngine {
       return {
         kind: 'ask_user',
         manualOnce: false,
+        allowBatchAutoResolve: false,
+        allowedActors: USER_ONLY_ACTORS,
         risk: 'risky',
         ruleId: verdict.ruleId,
         explanation,
-        filteredOptions: [...input.options],
+        filteredOptions: filterManualOnceOptions(input.options),
         allowSessionOption: false,
         policyVersion: verdict.policyVersion,
       }
@@ -400,10 +442,12 @@ export class ApprovalEngine {
       return {
         kind: 'ask_user',
         manualOnce: false,
+        allowBatchAutoResolve: false,
+        allowedActors: USER_ONLY_ACTORS,
         risk: 'risky',
         ruleId: verdict.ruleId,
         explanation,
-        filteredOptions: [...input.options],
+        filteredOptions: filterManualOnceOptions(input.options),
         allowSessionOption: false,
         policyVersion: verdict.policyVersion,
       }
@@ -485,6 +529,8 @@ export class ApprovalEngine {
     return {
       kind: 'ask_user',
       manualOnce: false,
+      allowBatchAutoResolve: true,
+      allowedActors: ALL_SETTLEMENT_ACTORS,
       risk: input.facts.upstreamRisk === 'safe' ? 'safe' : 'risky',
       ruleId: 'default:ask',
       explanation,
@@ -568,10 +614,12 @@ export class ApprovalEngine {
     return {
       kind: 'ask_user',
       manualOnce: false,
+      allowBatchAutoResolve: false,
+      allowedActors: USER_ONLY_ACTORS,
       risk: 'risky',
       ruleId: 'audit:unhealthy',
       explanation,
-      filteredOptions: [...input.options],
+      filteredOptions: filterManualOnceOptions(input.options),
       allowSessionOption: false,
       policyVersion,
     }
