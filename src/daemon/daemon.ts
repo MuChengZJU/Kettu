@@ -1,3 +1,4 @@
+import { ApprovalSecrets } from '../main/approval-secrets'
 // `kettu run`: what main does in the desktop app, without windows. It holds the control socket,
 // the host's key and the settings, starts the hosts and stops them in order. It alone writes the
 // settings, so a change from the CLI comes through the control socket and applies at once.
@@ -578,6 +579,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     changed: (contents) => hosts?.marketKeysChanged(contents),
     log: createLogger('market-keys'),
   })
+  const approvalSecrets = await ApprovalSecrets.load(options.dataPath, null, (secrets) =>
+    hosts?.pushApprovalSecrets(secrets),
+  )
   const sshSecrets = await SshSecretsStore.load({
     file: sshSecretsFile(options.dataPath),
     cipher: null,
@@ -620,6 +624,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     settings: () => settings.get(),
     marketKeys: () => marketKeys.contentsForHost(),
     sshVault: () => sshVault.snapshot(),
+    approvalSecrets: () => approvalSecrets.push(),
     sshSecrets: () => sshSecrets.pushPayload(),
     onSshAudit: (record) => void sshAudit.append(record),
     marketOAuth: (serverId, state) => void marketKeys.setOAuth(serverId, state),
@@ -774,6 +779,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     hosts: running,
     env: options.env,
     marketKeys,
+    approvalSecrets,
     sshVault,
     sshAudit,
     useOwnRelay: useOwn,

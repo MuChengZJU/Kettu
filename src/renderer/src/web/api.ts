@@ -460,6 +460,11 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       setAgentEnv: (agentId, variable, value) =>
         admin('marketplace.setAgentEnv', { agentId, variable, value }),
     },
+    approvalSecrets: {
+      list: () => admin('approvalSecrets.list', {}),
+      upsert: (input) => admin('approvalSecrets.upsert', { input }),
+      delete: (id) => admin('approvalSecrets.delete', { id }),
+    },
     sshVault: {
       get: () => admin('sshVault.get'),
       setEnabled: (enabled) => admin('sshVault.setEnabled', { enabled }),

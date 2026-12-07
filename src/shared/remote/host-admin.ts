@@ -1,3 +1,4 @@
+import type { CredentialInput, CredentialMeta } from '@shared/approval-provider'
 // What an owner's device asks of a host beyond its sessions: the host's part of the settings and the
 // host-level actions of the Settings page. The remote host hands each call to its parent, the
 // desktop app's main process or the daemon, which runs it with the checks of the local page.
@@ -646,6 +647,9 @@ export interface AccountAttachResult {
 export interface HostAdminContract {
   'settings.get': { params: undefined; result: HostSettingsPart }
   /** Refused unless every key it sets is the host's. */
+  'approvalSecrets.list': { params: Record<string, never>; result: CredentialMeta[] }
+  'approvalSecrets.upsert': { params: { input: CredentialInput }; result: CredentialMeta[] }
+  'approvalSecrets.delete': { params: { id: string }; result: CredentialMeta[] }
   'approval.reloadPolicy': { params: Record<string, never>; result: HostSettingsPart }
   'settings.update': { params: { patch: SettingsPatch }; result: HostSettingsPart }
   /** Adds an agent to a multi-agent harness, in a folder on the host or a new one. */
@@ -842,6 +846,9 @@ export type HostAdminResult<M extends HostAdminMethod> = HostAdminContract[M]['r
 
 const METHODS: Record<HostAdminMethod, true> = {
   'settings.get': true,
+  'approvalSecrets.list': true,
+  'approvalSecrets.upsert': true,
+  'approvalSecrets.delete': true,
   'approval.reloadPolicy': true,
   'settings.update': true,
   'settings.addAgent': true,

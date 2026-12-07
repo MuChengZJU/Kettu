@@ -1,3 +1,4 @@
+import type { ApprovalSecretsPush } from '@shared/approval-provider'
 import type { McpInstallEntry } from '@shared/mcp-discovery'
 import type { DeviceCall, DeviceCallAnswer } from '@shared/device-agent'
 import type { TerminalCall, TerminalCallAnswer } from '@shared/terminal-agent'
@@ -127,6 +128,7 @@ export interface AgentHostDeps {
   /** Managed SSH servers topology snapshot pushed to agent-host at start and on change. */
   sshVault?(): SshVaultSnapshot
   /** Managed SSH secrets pushed strictly into agent-host memory at start and on change. */
+  approvalSecrets?(): ApprovalSecretsPush
   sshSecrets?(): SshSecretsPush
   /** Appends an SSH audit record emitted by agent-host to the host-local audit log. */
   onSshAudit?(record: SshAuditRecord): void
@@ -496,6 +498,9 @@ export class AgentHost {
         return [
           { type: 'host:market-keys', ...deps.marketKeys() },
           ...(deps.sshVault ? [{ type: 'host:ssh-vault' as const, vault: deps.sshVault() }] : []),
+          ...(deps.approvalSecrets
+            ? [{ type: 'host:approval-secrets' as const, secrets: deps.approvalSecrets() }]
+            : []),
           ...(deps.sshSecrets
             ? [{ type: 'host:ssh-secrets' as const, secrets: deps.sshSecrets() }]
             : []),
@@ -611,6 +616,10 @@ export class AgentHost {
   }
 
   /** Pushes updated Managed SSH secrets directly into agent-host memory. */
+  pushApprovalSecrets(secrets: ApprovalSecretsPush): void {
+    this.host.post({ type: 'host:approval-secrets', secrets })
+  }
+
   pushSshSecrets(secrets: SshSecretsPush): void {
     this.host.post({ type: 'host:ssh-secrets', secrets })
   }

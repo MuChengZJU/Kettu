@@ -1,3 +1,5 @@
+import type { CredentialInput } from '@shared/approval-provider'
+import type { ApprovalSecrets } from './approval-secrets'
 // The host's parent answering its owner's devices beyond their sessions: the host's part of the
 // settings and the host's actions in Settings, with the checks the window's calls have. Main and
 // the daemon each hand it what they run, so it never imports Electron.
@@ -248,6 +250,7 @@ export interface AdminDiagnostics {
 }
 
 export interface HostAdminDeps {
+  approvalSecrets?: ApprovalSecrets
   settings: SettingsStore
   agentFolders: AgentFolders
   platform: Platform
@@ -545,6 +548,16 @@ export class HostAdmin {
     return true
   }
 
+  private requireApprovalAdmin(deviceId: string): void {
+    const status = this.deps.remoteStatus()
+    if (
+      status.state === 'off' ||
+      !status.devices.some((device) => device.id === deviceId) ||
+      this.deps.canUpdateDevice?.(deviceId) === false
+    )
+      throw new AdminError('forbidden', 'Host administrator required')
+  }
+
   private requireUpdatePermission(deviceId: string): AdminUpdates {
     const updates = this.updates()
     if (updates.getStatus().state.kind === 'off') {
@@ -569,12 +582,26 @@ export class HostAdmin {
     switch (method) {
       case 'settings.get':
         return this.hostPart()
+      case 'approvalSecrets.list':
+      case 'approvalSecrets.upsert':
+      case 'approvalSecrets.delete': {
+        this.requireApprovalAdmin(deviceId)
+        const store = this.deps.approvalSecrets
+        if (!store) throw new AdminError('unavailable', 'Approval credentials unavailable')
+        if (method === 'approvalSecrets.list') return store.list()
+        const input = fields(params)
+        return method === 'approvalSecrets.upsert'
+          ? store.upsert(input.input as CredentialInput)
+          : store.delete(String(input.id))
+      }
       case 'approval.reloadPolicy':
+        this.requireApprovalAdmin(deviceId)
         await settings.reloadPolicy()
         return this.hostPart()
       case 'settings.update': {
         const { patch } = fields(params)
         const record = fields(patch)
+        if ('approval' in record) this.requireApprovalAdmin(deviceId)
         const readOnly = readOnlyHostKeys(record)
         if (readOnly.length > 0) {
           throw invalid(`Only the host itself can change these settings: ${readOnly.join(', ')}`)

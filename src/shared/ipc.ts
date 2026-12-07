@@ -1,3 +1,4 @@
+import type { CredentialInput, CredentialMeta } from '@shared/approval-provider'
 import type { AccountStatus } from './account'
 import type { AgentsApi, HostMethod } from './agent-host'
 import type {
@@ -95,11 +96,7 @@ import type { DeviceCaptureKind, DevicesApi } from './device-host'
 import type { PreparedReport, ReportFileView, ReportRequest, ReportSubmitResult } from './report'
 import type { CatalogInstallResult, CatalogState, ThemeInstallResult, ThemesState } from './themes'
 import type { IslandState } from './island'
-import type {
-  NativePluginId,
-  NativePluginRecord,
-  NativePluginsSnapshot,
-} from './native-plugins'
+import type { NativePluginId, NativePluginRecord, NativePluginsSnapshot } from './native-plugins'
 import type { AgentId, HarnessId } from './thread'
 import type {
   TrayHostAgents,
@@ -550,6 +547,9 @@ export interface IpcInvokeContract {
     args: [agentId: string, variable: string, value: string | null]
     result: void
   }
+  'approval-secrets:list': { args: []; result: CredentialMeta[] }
+  'approval-secrets:upsert': { args: [input: CredentialInput]; result: CredentialMeta[] }
+  'approval-secrets:delete': { args: [id: string]; result: CredentialMeta[] }
   'ssh-vault:get': { args: []; result: SshVaultSnapshot }
   'ssh-vault:set-enabled': { args: [enabled: boolean]; result: SshVaultSnapshot }
   'ssh-vault:upsert-server': { args: [input: SshServerUpsertInput]; result: ManagedSshServer }
@@ -1121,6 +1121,11 @@ export interface KettuApi {
     setAgentEnv(agentId: string, variable: string, value: string | null): Promise<void>
   }
   /** Host-local Managed SSH Servers vault, shared credentials, import and audit log. */
+  approvalSecrets: {
+    list(): Promise<CredentialMeta[]>
+    upsert(input: CredentialInput): Promise<CredentialMeta[]>
+    delete(id: string): Promise<CredentialMeta[]>
+  }
   sshVault: {
     get(): Promise<SshVaultSnapshot>
     setEnabled(enabled: boolean): Promise<SshVaultSnapshot>

@@ -1,3 +1,4 @@
+import type { ApprovalSecretsPush } from '@shared/approval-provider'
 import { randomUUID as mcpId } from 'node:crypto'
 import { githubReferenceOf } from '@shared/git'
 import type {
@@ -908,6 +909,7 @@ export class AgentHost {
     credentials: [],
     plainTextSecrets: false,
   }
+  private approvalSecrets: ApprovalSecretsPush = { version: 0, byId: {} }
   private sshSecrets: SshSecretsPush = { byId: {}, plainText: false }
   /** What was put off or refused, to publish later. */
   private readonly publishDrafts: PublishDrafts
@@ -4833,6 +4835,10 @@ export class AgentHost {
   }
 
   /** Replaces Managed SSH secret material in memory (never written by agent-host or sent to clients). */
+  setApprovalSecrets(secrets: ApprovalSecretsPush): void {
+    if (secrets.version > this.approvalSecrets.version) this.approvalSecrets = secrets
+  }
+
   setSshSecrets(secrets: SshSecretsPush): void {
     this.sshSecrets = secrets
   }
