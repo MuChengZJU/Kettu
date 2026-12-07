@@ -113,23 +113,18 @@ const READ_ONLY_MODES_BY_HARNESS: Readonly<Record<RankedHarness, ReadonlySet<str
 
 /**
  * Whether `mode` is an exact, recognized read-only / planning mode for `agentId`'s harness.
- * Rejects non-canonical spellings (e.g. `"readonly"` on Codex) and unknown mode strings so callers
- * never skip worktree isolation or folder write-locking without actually entering read-only mode.
+ * Fails closed when `agentId` is omitted or belongs to an unknown/unranked harness, and rejects
+ * non-canonical spellings (e.g. `"readonly"` on Codex) so callers never skip worktree isolation
+ * or folder write-locking without actually entering read-only mode.
  */
 export function isReadOnlyPermissionMode(
   mode: string | null | undefined,
   agentId?: AgentId | null,
 ): boolean {
-  if (typeof mode !== 'string') return false
-  const trimmed = mode.trim()
-  if (trimmed === '') return false
-  if (agentId) {
-    const harness = harnessOf(agentId)
-    if (isRankedHarness(harness)) {
-      return READ_ONLY_MODES_BY_HARNESS[harness].has(trimmed)
-    }
-  }
-  return trimmed === 'read-only' || trimmed === 'plan'
+  if (typeof mode !== 'string' || !agentId) return false
+  const harness = harnessOf(agentId)
+  if (!isRankedHarness(harness)) return false
+  return READ_ONLY_MODES_BY_HARNESS[harness].has(mode)
 }
 
 /** 校验某原生权限模式是否在 Bot 对话入口上限（read / write / commands / full）允许范围内。 */

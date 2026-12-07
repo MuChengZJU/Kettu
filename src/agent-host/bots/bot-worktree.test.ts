@@ -106,6 +106,8 @@ describe('Bot worktree allocation with SessionManager and real Git repos (#3902)
         type: 'select',
         value: 'default',
         choices: [
+          { value: 'plan', name: 'Plan' },
+          { value: 'build', name: 'Build' },
           { value: 'default', name: 'Ask' },
           { value: 'acceptEdits', name: 'Accept edits' },
           { value: 'auto', name: 'Auto' },
@@ -490,6 +492,22 @@ describe('Bot worktree allocation with SessionManager and real Git repos (#3902)
     })
     expect(invalidModeRes.branch).toBe('kettu/noncanonical-readonly')
     expect(sessions.summary(invalidModeRes.sessionId).worktree).toBeDefined()
+
+    // Unknown/unranked harness requesting "plan" must fail closed and keep worktree isolation.
+    const unknownHarnessPlanRes = await sessions.createBotWorkSession({
+      projectPath: repoDir,
+      agentId: 'opencode',
+      model: null,
+      prompt: 'Unknown harness plan mode',
+      title: 'Unknown harness plan',
+      level: 'write',
+      mode: 'plan',
+      bot: makeBotRef({ requestId: 'req-unknown-harness-plan' }),
+    })
+    expect(unknownHarnessPlanRes.branch).toBe('kettu/unknown-harness-plan')
+    const unknownWt = sessions.summary(unknownHarnessPlanRes.sessionId).worktree
+    expect(unknownWt).toBeDefined()
+    expect(newSessionCwds.at(-1)).toBe(unknownWt!.path)
 
     // Remote sessions.create with explicit worktree: false keeps the session in repoDir with branch: null.
     const remoteNoWt = await sessions.create({
