@@ -1026,6 +1026,7 @@ type WriterProbe = Pick<BotRequest, 'targetHostId' | 'projectPath' | 'targetPlat
   level?: BotGrantLevel
   workspace?: true
   requestedMode?: string | null
+  agentId?: AgentId
 }
 
 /** What a webhook call came to: the answer for the caller and the work it led to. */
@@ -6589,7 +6590,7 @@ export class BotManager {
     // Work that would wait in line is not taken once the line is full.
     const offline = targetHostId !== null && (!hostInfo || !hostInfo.online)
     const noWorktree = params.worktree === false
-    const readOnlyMode = isReadOnlyPermissionMode(requestedMode)
+    const readOnlyMode = isReadOnlyPermissionMode(requestedMode, agentId)
     const useWorktree = botWorktreeForLevel(level, {
       extraFolder: isExtraFolder,
       ...(noWorktree ? { worktree: false } : {}),
@@ -6604,6 +6605,7 @@ export class BotManager {
           targetPlatform,
           level,
           scope,
+          agentId,
           ...(requestedMode ? { requestedMode } : {}),
         })
     if (before || writerAhead || (!offline && !this.hasConcurrencySlot(bot))) {
@@ -6979,7 +6981,7 @@ export class BotManager {
       workspace: request.workspace,
       extraFolder: target.source === 'extra_folder',
       ...(request.noWorktree ? { worktree: false } : {}),
-      readOnlyMode: isReadOnlyPermissionMode(request.requestedMode),
+      readOnlyMode: isReadOnlyPermissionMode(request.requestedMode, request.agentId),
     })
   }
 
@@ -7026,7 +7028,7 @@ export class BotManager {
   /** Whether work may change files in its folder: any level above read, outside the Bot's space. */
   private writesFiles(work: WriterProbe): boolean {
     if (work.workspace) return false
-    if (isReadOnlyPermissionMode(work.requestedMode)) return false
+    if (isReadOnlyPermissionMode(work.requestedMode, work.agentId)) return false
     return (work.level ?? grantLevelOfScope(work.scope.level)) !== 'read'
   }
 
@@ -7235,7 +7237,7 @@ export class BotManager {
       workspace: request.workspace,
       extraFolder: request.extraFolder,
       ...(request.noWorktree ? { worktree: false } : {}),
-      readOnlyMode: isReadOnlyPermissionMode(request.requestedMode),
+      readOnlyMode: isReadOnlyPermissionMode(request.requestedMode, request.agentId),
     })
     request.worktree = useWorktree
     const launchRequestedMode =

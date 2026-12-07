@@ -102,7 +102,7 @@ describe('dispatchRemoteBotSession', () => {
     const readPayload = callHost.mock.calls[0]?.[2] as Record<string, unknown> | undefined
     expect(readPayload?.worktree).toBeUndefined()
 
-    // Explicit worktree: false skips worktree even for write-capable dispatches.
+    // Explicit worktree: false forwards worktree: false so the remote host skips default worktree creation.
     callHost.mockClear()
     const noWtCall = makeCall({ scope: { level: 'edit', web: false }, worktree: false })
     await dispatchRemoteBotSession({
@@ -111,7 +111,7 @@ describe('dispatchRemoteBotSession', () => {
       callHost,
     })
     const noWtPayload = callHost.mock.calls[0]?.[2] as Record<string, unknown> | undefined
-    expect(noWtPayload?.worktree).toBeUndefined()
+    expect(noWtPayload?.worktree).toBe(false)
   })
 
   it('fails closed without calling sessions.create when an older remote host lacks SESSION_SCOPE_FEATURE', async () => {

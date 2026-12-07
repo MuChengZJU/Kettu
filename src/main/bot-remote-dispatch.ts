@@ -133,7 +133,7 @@ export async function dispatchRemoteBotSession(params: {
   const useWorktree = botWorktreeForLevel(effectiveLevel, {
     extraFolder: call.extraFolder,
     worktree: call.worktree,
-    readOnlyMode: isReadOnlyPermissionMode(call.mode),
+    readOnlyMode: isReadOnlyPermissionMode(call.mode, call.agentId),
   })
 
   try {
@@ -149,7 +149,11 @@ export async function dispatchRemoteBotSession(params: {
       ...(useWorktree && call.context ? { botContext: call.context } : {}),
       ...(call.extraFolder ? { registerProject: false } : {}),
       ...(Object.keys(options).length > 0 ? { options } : {}),
-      ...(useWorktree ? { worktree: { base: 'HEAD' } } : {}),
+      ...(useWorktree
+        ? { worktree: { base: 'HEAD' } }
+        : call.worktree === false
+          ? { worktree: false }
+          : {}),
     })) as SessionSummary
     return { ok: true, data: { sessionId: created.id, branch: created.branch } }
   } catch (error) {

@@ -476,5 +476,33 @@ describe('Bot worktree allocation with SessionManager and real Git repos (#3902)
     expect(planRes.branch).toBeNull()
     expect(sessions.summary(planRes.sessionId).worktree).toBeUndefined()
     expect(newSessionCwds[1]).toBe(repoDir)
+
+    // Non-canonical spelling ("readonly") must NOT skip worktree isolation.
+    const invalidModeRes = await sessions.createBotWorkSession({
+      projectPath: repoDir,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'Non-canonical readonly spelling',
+      title: 'Non-canonical readonly',
+      level: 'write',
+      mode: 'readonly',
+      bot: makeBotRef({ requestId: 'req-invalid-readonly' }),
+    })
+    expect(invalidModeRes.branch).toBe('kettu/noncanonical-readonly')
+    expect(sessions.summary(invalidModeRes.sessionId).worktree).toBeDefined()
+
+    // Remote sessions.create with explicit worktree: false keeps the session in repoDir with branch: null.
+    const remoteNoWt = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repoDir,
+      prompt: [{ type: 'text', text: 'Remote in-place write' }],
+      title: 'Remote in-place',
+      scope: { level: 'edit', web: true },
+      bot: makeBotRef({ requestId: 'req-remote-no-wt' }),
+      worktree: false,
+    })
+    expect(remoteNoWt.branch).toBeNull()
+    expect(remoteNoWt.worktree).toBeUndefined()
+    expect(newSessionCwds.at(-1)).toBe(repoDir)
   })
 })

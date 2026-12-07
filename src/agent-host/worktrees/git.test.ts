@@ -563,6 +563,46 @@ describe('createWorktreeGit', () => {
           projectRepositories: nineRepos,
         }),
       ).rejects.toThrow(/Select which repositories/i)
+
+      // Single-repo with stale saved repositories setting still uses createSingle (never drops to null).
+      const staleSingle = new WorktreeManager({
+        git: worktrees,
+        platform: process.platform === 'win32' ? 'win32' : 'darwin',
+        settings: () => ({
+          branchTemplate: 'kettu/{slug}',
+          copy: [],
+          setup: null,
+          waitForSetup: false,
+          repositories: [path.join(dir, 'deleted-stale-repo')],
+        }),
+        root: () => null,
+        projectRepositories: async (target) =>
+          target === repoAReal ? { projectRoot: repoAReal, repositories: [repoAReal] } : null,
+        env: async () => ({ ...process.env, ...ENV }),
+        log: () => {},
+      })
+      const singleCreated = await staleSingle.createDefault(repoAReal, { text: 'stale single fix' })
+      expect(singleCreated).not.toBeNull()
+      expect(singleCreated!.branch).toBe('kettu/stale-single-fix')
+
+      // Multi-repo with stale saved repositories setting surfaces selection error instead of null.
+      const staleMulti = new WorktreeManager({
+        git: worktrees,
+        platform: process.platform === 'win32' ? 'win32' : 'darwin',
+        settings: () => ({
+          branchTemplate: 'kettu/{slug}',
+          copy: [],
+          setup: null,
+          waitForSetup: false,
+          repositories: [path.join(dir, 'deleted-stale-repo')],
+        }),
+        root: () => null,
+        projectRepositories: async (target) =>
+          target === wsReal ? { projectRoot: wsReal, repositories: [repoAReal, repoBReal] } : null,
+        env: async () => ({ ...process.env, ...ENV }),
+        log: () => {},
+      })
+      await expect(staleMulti.createDefault(wsReal, { text: 'stale multi fix' })).rejects.toThrow()
     })
   })
 
