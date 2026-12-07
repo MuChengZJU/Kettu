@@ -1214,6 +1214,13 @@ export class BotManager {
   private readonly activeStops = new Map<string, { keys: string[]; requestIds: string[] }>()
   /** Request IDs currently awaiting `readWorkReply` inside `applySessionState`. */
   private readonly readingWorkReply = new Set<string>()
+  /** Monotonic execution round counter per request so slow readWorkReply never settles a newer round. */
+  private readonly requestEpochs = new Map<string, number>()
+  /** Latest session state update received while `readingWorkReply` held the request. */
+  private readonly deferredSessionStates = new Map<
+    string,
+    Parameters<BotManager['applySessionState']>[1]
+  >()
   /** Request IDs whose in-flight delivery was interrupted by `beginSessionStop`. */
   private readonly suppressedDeliveries = new Set<string>()
   private remoteEventsNeeded = false
@@ -1632,6 +1639,8 @@ export class BotManager {
     this.stoppingSessions.clear()
     this.activeStops.clear()
     this.readingWorkReply.clear()
+    this.requestEpochs.clear()
+    this.deferredSessionStates.clear()
     this.suppressedDeliveries.clear()
     await Promise.all([this.drainWrites(), this.channels.dispose()])
   }
@@ -7885,6 +7894,7 @@ export class BotManager {
     const beforeReconnectedAt = request.reconnectedAt
     const hadFolderReported = this.folderReported.delete(request.id)
     // Re-arm before sending so fast session updates during dispatch are not ignored as terminal.
+    this.bumpRequestEpoch(request.id)
     request.status = 'running'
     request.endedAt = null
     request.error = null
@@ -10534,6 +10544,16 @@ export class BotManager {
     }
   }
 
+  private requestEpoch(requestId: string): number {
+    return this.requestEpochs.get(requestId) ?? 0
+  }
+
+  private bumpRequestEpoch(requestId: string): number {
+    const next = this.requestEpoch(requestId) + 1
+    this.requestEpochs.set(requestId, next)
+    return next
+  }
+
   private async applySessionState(
     request: BotRequest,
     update: {
@@ -10554,6 +10574,7 @@ export class BotManager {
       return
     }
     if (this.readingWorkReply.has(request.id)) {
+      this.deferredSessionStates.set(request.id, update)
       return
     }
     const cutBefore = request.cutAt
@@ -10695,6 +10716,7 @@ export class BotManager {
             request.summary = null
             request.endedAt = this.now()
           } else {
+            const epoch = this.requestEpoch(request.id)
             this.readingWorkReply.add(request.id)
             let summary: string | null
             try {
@@ -10702,6 +10724,15 @@ export class BotManager {
             } finally {
               this.readingWorkReply.delete(request.id)
             }
+            if (this.requestEpoch(request.id) !== epoch) {
+              const deferred = this.deferredSessionStates.get(request.id)
+              this.deferredSessionStates.delete(request.id)
+              if (deferred && !this.disposed) {
+                await this.applySessionState(request, deferred)
+              }
+              return
+            }
+            this.deferredSessionStates.delete(request.id)
             if (
               request.sessionId !== null &&
               this.isStoppingSession(request.targetHostId, request.sessionId)
@@ -11927,6 +11958,7 @@ export class BotManager {
       return
     } else {
       if (this.readingWorkReply.has(parent.id)) return
+      const epoch = this.requestEpoch(parent.id)
       this.readingWorkReply.add(parent.id)
       let summary: string | null
       try {
@@ -11934,6 +11966,15 @@ export class BotManager {
       } finally {
         this.readingWorkReply.delete(parent.id)
       }
+      if (this.requestEpoch(parent.id) !== epoch) {
+        const deferred = this.deferredSessionStates.get(parent.id)
+        this.deferredSessionStates.delete(parent.id)
+        if (deferred && !this.disposed) {
+          await this.applySessionState(parent, deferred)
+        }
+        return
+      }
+      this.deferredSessionStates.delete(parent.id)
       if (this.disposed || BOT_TERMINAL_STATUSES.has(parent.status)) return
       parent.summary = summary
       parent.status = 'delivered'
