@@ -373,6 +373,19 @@ export function PermissionEntry({
       </span>
       {rawReason ? <span>{rawReason}</span> : null}
     </span>
+  ) : permission?.shadowHint ? (
+    <span className="flex flex-col gap-1">
+      {rawReason}
+      <span className="text-xs text-muted-foreground">
+        {t('permission.answer.shadowHint', {
+          tier: permission.shadowHint.tier === 'tier1' ? 1 : 2,
+          verdict: t(
+            `permission.answer.shadowVerdict.${permission.shadowHint.injectionSuspected ? 'ask' : permission.shadowHint.verdict}`,
+          ),
+          confidence: Math.round(permission.shadowHint.confidence * 100),
+        })}
+      </span>
+    </span>
   ) : (
     rawReason
   )

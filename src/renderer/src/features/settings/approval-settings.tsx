@@ -1,7 +1,8 @@
 // Settings > Agents > Unified approval interceptor configuration rows.
 
 import { useTranslation } from 'react-i18next'
-import { APPROVAL_ENGINE_FEATURE } from '@shared/remote/protocol'
+import { ApprovalRulesEditor, SmartApprovalEditor } from './approval-smart-rows'
+import { APPROVAL_ENGINE_FEATURE, APPROVAL_V3_FEATURE } from '@shared/remote/protocol'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useHostsStore } from '@renderer/stores/hosts'
 import {
@@ -36,6 +37,10 @@ export function useApprovalSettingsRows(): RowDef[] {
     ),
   }
 
+  const v3 =
+    hostId === null ||
+    (remoteHost?.connection.state === 'online' &&
+      remoteHost.connection.features?.includes(APPROVAL_V3_FEATURE))
   const disabled = !hostSupportsApproval
 
   return [
@@ -65,6 +70,34 @@ export function useApprovalSettingsRows(): RowDef[] {
       layout: 'block',
       render: (text) => <ApprovalHarnessesRow text={text} disabled={disabled} />,
     },
+    ...(v3
+      ? ([
+          {
+            id: 'approval-rules',
+            setting: 'agents.approval-rules',
+            group,
+            layout: 'block',
+            render: (text) => (
+              <div className="grid gap-3">
+                {text}
+                <ApprovalRulesEditor key={hostId ?? 'local'} />
+              </div>
+            ),
+          },
+          {
+            id: 'approval-smart',
+            setting: 'agents.approval-smart',
+            group,
+            layout: 'block',
+            render: (text) => (
+              <div className="grid gap-3">
+                {text}
+                <SmartApprovalEditor key={hostId ?? 'local'} />
+              </div>
+            ),
+          },
+        ] satisfies RowDef[])
+      : []),
     {
       id: 'approval-trusted-mcp',
       setting: 'agents.approval-trusted-mcp',
