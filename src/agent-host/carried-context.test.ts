@@ -395,22 +395,43 @@ describe('history turn trimming and latest-turn reply extraction', () => {
       ]),
     ).toBe(`${longReport}\n\nMemory updated.`)
 
-    // 2. Trailing non-steered `from` report (waitingBackground wake) that only ran tools walks back to the previous turn's report.
-    const fromUser: ThreadEntry = {
+    // 2. Trailing non-steered child completion report (`from.ended`) that only ran tools walks back to the previous turn's report.
+    const fromReportUser: ThreadEntry = {
       kind: 'user',
       id: `f${++counter}`,
       content: [{ type: 'text', text: '[Session report]' }],
-      from: { sessionId: 'child-1', title: 'Child task' },
+      from: {
+        sessionId: 'child-1',
+        title: 'Child task',
+        ended: { agent: 'Antigravity', stopReason: 'end_turn' },
+      },
     }
     expect(
       latestWorkSessionReply([
         user('Execute plan'),
         reply(longReport),
         turnEnd(),
-        fromUser,
+        fromReportUser,
         tool('archive_session', '{}', 'ok'),
       ]),
     ).toBe(longReport)
+
+    // 2b. Normal follow-up task message (`from` without `ended`/`event` and without `kettu`) MUST NOT cross back into Turn 1's report.
+    const followUpTaskUser: ThreadEntry = {
+      kind: 'user',
+      id: `fu${++counter}`,
+      content: [{ type: 'text', text: 'Now run a second follow-up check' }],
+      from: { sessionId: 'caller-1', title: 'Caller' },
+    }
+    expect(
+      latestWorkSessionReply([
+        user('Execute plan'),
+        reply(longReport),
+        turnEnd(),
+        followUpTaskUser,
+        tool('Read', '', 'ok'),
+      ]),
+    ).toBeNull()
 
     // 3. Trailing non-steered `kettu` injected entry walks back to the previous turn's report.
     const kettuUser: ThreadEntry = {

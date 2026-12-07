@@ -598,4 +598,96 @@ describe('Messages Kettu sends to a Bot’s sessions on its own', () => {
     expect(finalReport!.text).toContain('Detailed audit findings from work session')
     expect(finalReport!.text).not.toContain('Completed "Audit A".')
   })
+
+  it('does not let a stale slow readWorkReply settle a newer follow-up round and replays deferred updates', async () => {
+    let seq = 1
+    let readCount = 0
+    let releaseRound1Reply!: (value: string) => void
+    const round1Reply = new Promise<string>((resolve) => {
+      releaseRound1Reply = resolve
+    })
+    const settledReports: Array<{ sessionId: string; text: string }> = []
+
+    const bridge: BotSessionBridge = {
+      createMainSession: async () => ({ sessionId: `main-${seq++}` }),
+      createWorkSession: async () => ({ sessionId: `work-${seq++}`, branch: null }),
+      sendMessage: async () => {},
+      readLatestReply: async () => {
+        readCount += 1
+        if (readCount === 1) return round1Reply
+        return 'Round 2 follow-up findings'
+      },
+      archiveSession: async () => {},
+      deleteSession: async () => {},
+      cancelSession: async () => {},
+      deliverReport: async (sessionId, text) => {
+        settledReports.push({ sessionId, text })
+      },
+      isSessionRunning: () => false,
+      isSessionActivelyRunning: () => false,
+      countBotWorkSessions: () => 0,
+      upsertReceiptJob: () => {},
+      addHandoffEntry: () => `handoff-${seq++}`,
+      updateHandoffEntry: () => {},
+    }
+
+    const manager = new BotManager({
+      userDataPath: tmpDir,
+      platform: 'darwin',
+      hostName: () => 'MacBook Pro',
+      settings: () => makeSettings(),
+      projects: () => [{ path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1 }],
+      agents: () => [fakeAgent()],
+      sessions: bridge,
+      emit: () => {},
+      reportDebounceMs: 5,
+      log: () => {},
+    })
+    managers.push(manager)
+    await manager.load()
+
+    const bot = await manager.create({
+      name: 'Dev',
+      handle: 'dev',
+      agentId: 'claude-code',
+      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
+    })
+
+    const started = await manager.handoff({
+      botId: bot.id,
+      sessionId: 'caller-1',
+      text: 'Round 1 audit',
+      title: 'Audit',
+    })
+
+    // Round 1 finishes and enters slow readWorkReply.
+    const round1Finish = manager.onLocalSessionUpdate({
+      sessionId: started.botSessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: Date.now(),
+    })
+    await new Promise((r) => setTimeout(r, 10))
+
+    // Follow-up re-arms the same request for Round 2 while Round 1 readWorkReply is still pending.
+    await manager.handoffFollowUp('caller-1', started.botSessionId!, 'Round 2 follow-up')
+    // Round 2 finishes while Round 1 readWorkReply is STILL pending -> must be deferred, not dropped.
+    await manager.onLocalSessionUpdate({
+      sessionId: started.botSessionId!,
+      status: 'ready',
+      permissionCount: 0,
+      lastTurnEndedAt: Date.now() + 100,
+    })
+    expect(settledReports).toHaveLength(0)
+
+    // Now Round 1's stale read resolves: it must NOT settle with Round 1 text; instead it replays
+    // Round 2's deferred update and settles with Round 2's reply.
+    releaseRound1Reply('Stale round 1 findings')
+    await round1Finish
+
+    const finalReport = settledReports.find((r) => r.sessionId === 'caller-1')
+    expect(finalReport).toBeDefined()
+    expect(finalReport!.text).toContain('Round 2 follow-up findings')
+    expect(finalReport!.text).not.toContain('Stale round 1 findings')
+  })
 })

@@ -309,7 +309,12 @@ export function latestWorkSessionReply(entries: readonly ThreadEntry[]): string 
 
     if (boundaryIndex < 0) return null
     const boundary = entries[boundaryIndex]
-    if (boundary?.kind === 'user' && (boundary.kettu === true || boundary.from !== undefined)) {
+    const isCrossableBoundary =
+      boundary?.kind === 'user' &&
+      (boundary.kettu === true ||
+        boundary.from?.ended !== undefined ||
+        boundary.from?.event !== undefined)
+    if (isCrossableBoundary) {
       end = boundaryIndex
       continue
     }
