@@ -301,7 +301,9 @@ export class AcpV2Connection implements AgentConnection {
           terminals: this.terminals,
           echoedUserMessages: run.echoedUserMessages,
         })
-        const approvalFacts = target.isApprovalManaged?.()
+        const approvalManaged = target.isApprovalManaged?.() === true
+        const includeFacts = approvalManaged || target.isApprovalEnabled?.()
+        const approvalFacts = includeFacts
           ? await (async () => {
               const meta = target.approvalMeta?.()
               const agentId = meta?.agentId ?? this.hooks.agentId ?? 'antigravity'
@@ -352,6 +354,8 @@ export class AcpV2Connection implements AgentConnection {
                       .filter(Boolean)
                   : []
                 const signals = extractToolInputSignals(rawToolName, effectKind, rawInput, locs)
+                if (!approvalManaged && (effectKind !== 'execute' || !signals.commands.length))
+                  return undefined
                 return buildApprovalFacts({
                   harness,
                   agentId,

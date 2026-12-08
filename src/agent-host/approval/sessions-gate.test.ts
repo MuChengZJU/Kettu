@@ -4,7 +4,11 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SessionSummary } from '@shared/agent-host'
 import { DEFAULT_APPROVAL_SETTINGS } from '@shared/approval'
-import { KETTU_ALLOW_SESSION_OPTION_ID } from '@shared/permission-modes'
+import {
+  KETTU_ALLOW_FINE_SESSION_OPTION_ID,
+  KETTU_ALLOW_PERSIST_OPTION_ID,
+  KETTU_ALLOW_SESSION_OPTION_ID,
+} from '@shared/permission-modes'
 import {
   isThreadEntry,
   type BotWorkRequestEntry,
@@ -154,6 +158,53 @@ describe('SessionManager unified approval gates', () => {
       output: { patches: [{ op: 'entry.add', entry }], effects: [] },
     }
   }
+
+  it.each(['allow-once', 'reject-once'])(
+    'lets a relay settle an ordinary command with %s only',
+    async (optionId) => {
+      const { sessions, getTarget, endTurn } = createHarness()
+      await sessions.load()
+      const { id } = await sessions.create({
+        agentId: 'pi',
+        projectPath: projectDir,
+        prompt: [{ type: 'text', text: 'run tests' }],
+      })
+      await vi.waitFor(() => expect(getTarget()).not.toBeNull())
+      const command = 'pnpm test --filter login'
+      const request = makeToolRequest('login', command, 'execute')
+      const facts = await buildApprovalFacts({
+        harness: 'pi',
+        agentId: 'pi',
+        origin: 'user',
+        sessionId: id,
+        toolCallId: request.toolCallId,
+        rawToolName: 'bash',
+        effectKind: 'execute',
+        cwd: projectDir,
+        commands: [command],
+      })
+      const settled = getTarget()!.requestPermission(
+        { ...request, facts },
+        new AbortController().signal,
+      )
+      const permission = await vi.waitFor(async () => {
+        const tool = (await sessions.snapshot(id)).entries.find((e) => e.id === 'login')
+        if (tool?.kind !== 'tool' || !tool.permission) throw new Error('Waiting for permission')
+        return tool.permission
+      })
+      const relay = { pluginId: 'chat', plugin: 'chat', from: 'channel' }
+      for (const forbidden of [
+        'allow-always',
+        KETTU_ALLOW_PERSIST_OPTION_ID,
+        KETTU_ALLOW_FINE_SESSION_OPTION_ID,
+        KETTU_ALLOW_SESSION_OPTION_ID,
+      ])
+        expect(() => sessions.relayPermission(id, permission.requestId, forbidden, relay)).toThrow()
+      sessions.relayPermission(id, permission.requestId, optionId, relay)
+      await expect(settled).resolves.toEqual({ optionId })
+      endTurn()
+    },
+  )
 
   it('seals manualOnce redlines against bot/relay actors and batch session-gate loops', async () => {
     const { sessions, audit, getTarget, endTurn } = createHarness()

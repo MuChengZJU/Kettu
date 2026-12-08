@@ -148,7 +148,7 @@ describe('evaluateRedlines', () => {
     expect((await evaluateRedlines(upstreamDestructiveFacts))?.code).toBe('UPSTREAM_DESTRUCTIVE')
   })
 
-  it('exempts recursive delete strictly inside safe temp dirs while blocking outside', async () => {
+  it('blocks forced recursive deletion inside and outside scratch', async () => {
     const dir = await makeTempDir()
     const safeTempRm = await buildApprovalFacts({
       harness: 'pi',
@@ -161,7 +161,9 @@ describe('evaluateRedlines', () => {
       cwd: dir,
       commands: ['rm -rf ./scratch/build-out'],
     })
-    expect(await evaluateRedlines(safeTempRm, { cwd: dir })).toBeNull()
+    expect((await evaluateRedlines(safeTempRm, { cwd: dir }))?.code).toBe(
+      'RECURSIVE_OR_MASS_DELETE',
+    )
 
     const unsafeRm = await buildApprovalFacts({
       harness: 'pi',

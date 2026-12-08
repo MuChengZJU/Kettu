@@ -62,40 +62,44 @@ describe('ApprovalEngine', () => {
     expect(res.kind).toBe('passthrough_interactive')
   })
 
-  it('seals L3 redlines with manualOnce and strips all persistent allow options', async () => {
-    const dir = await makeTempDir()
-    const audit = new ApprovalAuditLog({ dirPath: dir })
-    const engine = new ApprovalEngine({ audit })
-    const facts = await buildApprovalFacts({
-      harness: 'pi',
-      agentId: 'pi',
-      sessionId: 's1',
-      origin: 'user',
-      toolCallId: 'tc1',
-      rawToolName: 'bash',
-      effectKind: 'execute',
-      cwd: dir,
-      commands: ['rm -rf /srv/data'],
-    })
+  it.each(['rm -rf /srv/data', 'rm -rf /tmp/demo', 'rm --recursive -f /tmp/demo'])(
+    'seals %s with manualOnce and strips all persistent allow options',
+    async (command) => {
+      const dir = await makeTempDir()
+      const audit = new ApprovalAuditLog({ dirPath: dir })
+      const engine = new ApprovalEngine({ audit })
+      const facts = await buildApprovalFacts({
+        harness: 'pi',
+        agentId: 'pi',
+        sessionId: 's1',
+        origin: 'user',
+        toolCallId: 'tc1',
+        rawToolName: 'bash',
+        effectKind: 'execute',
+        cwd: dir,
+        commands: [command],
+      })
 
-    const res = await engine.evaluate({
-      requestId: 'r1',
-      hostId: 'local',
-      interactive: false,
-      headless: false,
-      facts,
-      options: STANDARD_OPTIONS,
-      ceiling: { mode: 'default', scopeActive: false, withinScope: true },
-      safeTemp: { cwd: dir },
-    })
-    expect(res.kind).toBe('ask_user')
-    if (res.kind !== 'ask_user') return
-    expect(res.manualOnce).toBe(true)
-    expect(res.risk).toBe('destructive')
-    expect(res.allowSessionOption).toBe(false)
-    expect(res.filteredOptions.map((o) => o.id)).toEqual(['allow-once', 'reject-once'])
-    expect(res.explanation).toContain('【红线拦截 · 仅限单次确认】')
-  })
+      const res = await engine.evaluate({
+        requestId: 'r1',
+        hostId: 'local',
+        interactive: false,
+        headless: false,
+        facts,
+        options: STANDARD_OPTIONS,
+        ceiling: { mode: 'default', scopeActive: false, withinScope: true },
+        safeTemp: { cwd: dir },
+      })
+      expect(res.kind).toBe('ask_user')
+      if (res.kind !== 'ask_user') return
+      expect(res.allowedActors).toEqual(['user'])
+      expect(res.manualOnce).toBe(true)
+      expect(res.risk).toBe('destructive')
+      expect(res.allowSessionOption).toBe(false)
+      expect(res.filteredOptions.map((o) => o.id)).toEqual(['allow-once', 'reject-once'])
+      expect(res.explanation).toContain('【红线拦截 · 仅限单次确认】')
+    },
+  )
 
   it('immediately auto-denies L3 redlines in headless mode and records audit', async () => {
     const dir = await makeTempDir()

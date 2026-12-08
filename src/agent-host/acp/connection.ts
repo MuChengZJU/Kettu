@@ -834,7 +834,8 @@ export class AcpConnection implements AgentConnection {
           }
         }
 
-        const approvalFacts = approvalManaged
+        const includeFacts = approvalManaged || target.isApprovalEnabled?.()
+        const approvalFacts = includeFacts
           ? await (async () => {
               const meta = target.approvalMeta?.()
               const rootId = this.agy
@@ -880,6 +881,10 @@ export class AcpConnection implements AgentConnection {
                     .filter(Boolean)
                 : []
               const signals = extractToolInputSignals(rawToolName, effectKind, rawInput, locs)
+              // Native ACP fallback can evaluate a structured command. Keep requests without
+              // executable facts on the host's existing fail-closed path.
+              if (!approvalManaged && (effectKind !== 'execute' || !signals.commands.length))
+                return undefined
               const ann =
                 (typeof rawMeta?.annotations === 'object' && rawMeta.annotations !== null
                   ? (rawMeta.annotations as Record<string, unknown>)
