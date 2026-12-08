@@ -22139,7 +22139,20 @@ export class SessionManager {
     option: PermissionOption,
   ): void {
     const isAllow = option.kind === 'allow_once' || option.kind === 'allow_always'
-    if (option.id === KETTU_ALLOW_FINE_SESSION_OPTION_ID && actor !== 'user' && actor !== 'relay')
+    if (
+      actor === 'relay' &&
+      (pending.manualOnce ||
+        !pending.allowedActors.includes(actor) ||
+        (option.kind !== 'allow_once' && option.kind !== 'reject_once') ||
+        [
+          KETTU_ALLOW_FINE_SESSION_OPTION_ID,
+          KETTU_ALLOW_PERSIST_OPTION_ID,
+          KETTU_ALLOW_SESSION_OPTION_ID,
+          SESSION_ALLOW_OPTION_ID,
+        ].includes(option.id))
+    )
+      throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
+    if (option.id === KETTU_ALLOW_FINE_SESSION_OPTION_ID && actor !== 'user')
       throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
     if (isAllow && (!pending.allowedActors.includes(actor) || pending.canSettle?.() === false)) {
       throw new HostError('restricted', t('session.waiting.permission.notRelayable'))

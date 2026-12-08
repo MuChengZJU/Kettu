@@ -525,7 +525,8 @@ async function checkDeleteStep(
   homeDir: string,
 ): Promise<RedlineVerdict | null> {
   if (head === 'rm' || head === 'rimraf') {
-    let hasRecursiveOrForce = head === 'rimraf'
+    let recursive = head === 'rimraf'
+    let force = head === 'rimraf'
     const targets: string[] = []
     let endOfFlags = false
     for (const arg of args) {
@@ -534,19 +535,15 @@ async function checkDeleteStep(
         continue
       }
       if (!endOfFlags && arg.startsWith('-')) {
-        if (
-          arg === '--recursive' ||
-          arg === '--force' ||
-          (/^-[a-z]+$/i.test(arg) && (arg.includes('r') || arg.includes('R') || arg.includes('f')))
-        ) {
-          hasRecursiveOrForce = true
-        }
+        const shortFlags = /^-[a-z]+$/i.test(arg)
+        recursive ||= arg === '--recursive' || (shortFlags && /[rR]/.test(arg))
+        force ||= arg === '--force' || (shortFlags && arg.includes('f'))
         continue
       }
       targets.push(arg)
     }
 
-    if (targets.length === 0 && hasRecursiveOrForce) {
+    if (targets.length === 0 && (recursive || force)) {
       return {
         code: 'RECURSIVE_OR_MASS_DELETE',
         target: `${head} ${args.join(' ')}`.slice(0, 120),
@@ -572,12 +569,12 @@ async function checkDeleteStep(
         }
       }
       const inSafeTemp = isStrictlyInSafeTemp(resolved, safeTempRoots, ctx)
-      if (inSafeTemp) continue
-      if (hasRecursiveOrForce || isCoreDeleteTarget(resolved, cwd, platform, homeDir)) {
+      if (inSafeTemp && !(recursive && force)) continue
+      if (recursive || force || isCoreDeleteTarget(resolved, cwd, platform, homeDir)) {
         return {
           code: 'RECURSIVE_OR_MASS_DELETE',
           target: `${head} ${args.join(' ')}`.slice(0, 120),
-          detail: `Recursive/forced or core path deletion outside safe temp directories (${target})`,
+          detail: `Recursive/forced or core path deletion (${target})`,
         }
       }
     }
