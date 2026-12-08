@@ -1,5 +1,6 @@
 import { useMemo, useRef, type ReactNode, type Ref } from 'react'
 import {
+  Alert02Icon,
   Cancel01Icon,
   File01Icon,
   FileEditIcon,
@@ -7,7 +8,11 @@ import {
   TickDouble02Icon,
 } from '@hugeicons/core-free-icons'
 import { Trans, useTranslation } from 'react-i18next'
-import { KETTU_ALLOW_SESSION_OPTION_ID } from '@shared/permission-modes'
+import {
+  KETTU_ALLOW_PERSIST_OPTION_ID,
+  KETTU_ALLOW_FINE_SESSION_OPTION_ID,
+  KETTU_ALLOW_SESSION_OPTION_ID,
+} from '@shared/permission-modes'
 import {
   previewsCommand,
   type AgentId,
@@ -232,7 +237,12 @@ export function PermissionEntry({
   const allowWords = (s: PermissionScope): string => {
     const option = answers.allows[s]
     if (!option) return ''
-    if (option.id === KETTU_ALLOW_SESSION_OPTION_ID) return t('permission.card.allowSession')
+    if (
+      option.id === KETTU_ALLOW_SESSION_OPTION_ID ||
+      option.id === KETTU_ALLOW_FINE_SESSION_OPTION_ID
+    )
+      return t('permission.card.allowSession')
+    if (option.id === KETTU_ALLOW_PERSIST_OPTION_ID) return plainName(option.name)
     const alike = answers.scopes.filter((x) => answers.allows[x]?.kind === option.kind).length
     if (alike === 1 && option.kind === 'allow_once') return t('permission.card.allowOnce')
     if (alike === 1 && option.kind === 'allow_always') return t('permission.card.allowAlways')
@@ -243,7 +253,12 @@ export function PermissionEntry({
   const allowNote = (s: PermissionScope): string | undefined => {
     const option = answers.allows[s]
     if (!option) return undefined
-    if (option.id === KETTU_ALLOW_SESSION_OPTION_ID) return option.description
+    if (
+      option.id === KETTU_ALLOW_SESSION_OPTION_ID ||
+      option.id === KETTU_ALLOW_FINE_SESSION_OPTION_ID
+    )
+      return option.description
+    if (option.id === KETTU_ALLOW_PERSIST_OPTION_ID) return option.description
     const name = plainName(option.name)
     return name === allowWords(s) ? option.description : name
   }
@@ -364,6 +379,39 @@ export function PermissionEntry({
     }
   }
 
+  const manualOnce = permission?.manualOnce === true
+  const rawReason = permission?.reason ?? entry.description
+  const shadowVerdict = permission?.shadowHint
+    ? permission.shadowHint.injectionSuspected
+      ? 'ask'
+      : permission.shadowHint.verdict
+    : null
+  const reasonContent = manualOnce ? (
+    <span className="flex flex-col gap-1.5">
+      <span className="ks-permission__seal">
+        <Icon icon={Alert02Icon} size={12} />
+        <span>{t('permission.answer.redlineSeal')}</span>
+      </span>
+      {rawReason ? <span>{rawReason}</span> : null}
+    </span>
+  ) : permission?.shadowHint && shadowVerdict ? (
+    <span className="flex flex-col gap-1.5">
+      {rawReason ? <span>{rawReason}</span> : null}
+      <span className="ks-permission__shadow" data-verdict={shadowVerdict}>
+        <span className="ks-permission__shadow-dot" aria-hidden />
+        <span>
+          {t('permission.answer.shadowHint', {
+            tier: permission.shadowHint.tier === 'tier1' ? 1 : 2,
+            verdict: t(`permission.answer.shadowVerdict.${shadowVerdict}`),
+            confidence: Math.round(permission.shadowHint.confidence * 100),
+          })}
+        </span>
+      </span>
+    </span>
+  ) : (
+    rawReason
+  )
+
   return (
     <div
       ref={ref}
@@ -380,8 +428,8 @@ export function PermissionEntry({
           action={action}
           target={target ?? undefined}
           toolIcon={<Icon icon={KIND_GLYPH[entry.toolKind]} size={12} />}
-          risk={risk}
-          reason={permission?.reason ?? entry.description}
+          risk={manualOnce ? 'destructive' : risk}
+          reason={reasonContent}
           previewTitle={t('permission.card.touches')}
           preview={preview}
           scopes={[first ?? 'once']}
@@ -404,19 +452,23 @@ export function PermissionEntry({
               {plainName(option.name)}
             </button>
           ))}
-          trailingActions={rest.map((s) => (
-            <button
-              key={s}
-              type="button"
-              className="ui-prc__btn ks-permission__always"
-              disabled={busy}
-              title={allowNote(s)}
-              onClick={() => void respond(answers.allows[s])}
-            >
-              <Icon icon={TickDouble02Icon} size={14} />
-              {allowWords(s)}
-            </button>
-          ))}
+          trailingActions={
+            manualOnce
+              ? []
+              : rest.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    className="ui-prc__btn ks-permission__always"
+                    disabled={busy}
+                    title={[allowWords(s), allowNote(s)].filter(Boolean).join(' · ')}
+                    onClick={() => void respond(answers.allows[s])}
+                  >
+                    <Icon icon={TickDouble02Icon} size={14} />
+                    <span className="ks-permission__always-label">{allowWords(s)}</span>
+                  </button>
+                ))
+          }
           labels={labels}
         >
           {more.length > 0 ? more : undefined}

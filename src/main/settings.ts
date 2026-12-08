@@ -1,5 +1,6 @@
 import { randomInt } from 'node:crypto'
-import { join } from 'node:path'
+import { watch, type FSWatcher } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { FIGMA_LOCAL_MCP_URL, FIGMA_MCP_ID, FIGMA_REMOTE_MCP_URL } from '@shared/marketplace'
 import type { AddedAgent, OwnRelaySettings, SettingsFile } from '@shared/settings'
 import { HARNESS_IDS, isHarnessId, type AgentId, type HarnessId } from '@shared/thread'
@@ -111,6 +112,11 @@ async function migrateAgentRegistration(
 /** Owns settings.json: read once at startup, validated on every change, written atomically. */
 export class SettingsStore {
   private readonly listeners = new Set<SettingsListener>()
+
+  private policyPath?: string
+  private reloadGeneration = 0
+  private fileWatcher?: FSWatcher
+  private reloadTimer?: NodeJS.Timeout
 
   private constructor(
     private current: SettingsFile,
@@ -229,6 +235,45 @@ export class SettingsStore {
     }
   }
 
+  /** Watch the directory so atomic replacements of the settings file are observed. */
+  watchPolicy(path: string): void {
+    this.stopWatchingPolicy()
+    this.policyPath = path
+    this.fileWatcher = watch(dirname(path), { persistent: false }, (_, name) => {
+      if (name && name !== basename(path)) return
+      clearTimeout(this.reloadTimer)
+      this.reloadTimer = setTimeout(() => {
+        void this.reloadPolicy().catch((error) => log.warn(String(error)))
+      }, 250)
+      this.reloadTimer.unref()
+    })
+    this.fileWatcher.on('error', (error) => log.warn(String(error)))
+  }
+
+  stopWatchingPolicy(): void {
+    clearTimeout(this.reloadTimer)
+    this.fileWatcher?.close()
+  }
+
+  async reloadPolicy(): Promise<void> {
+    const path = this.policyPath
+    if (!path) throw Error('Approval policy reload is unavailable')
+    const previous = this.current
+    const generation = ++this.reloadGeneration
+    await this.flush()
+    const read = await readJsonFile(path)
+    if (previous !== this.current || generation !== this.reloadGeneration) return
+    if (read.kind !== 'ok') throw Error('Could not reload approval policy')
+    const loaded = parseSettingsFile(read.value)
+    if (loaded.problems.length || loaded.readOnly) throw Error('Invalid approval policy file')
+    const approval = { ...loaded.settings.approval }
+    delete approval.shadowStartedAt
+    const next = mergeSettings(previous, { approval })
+    const persistTiming = next.approval.shadowStartedAt !== loaded.settings.approval.shadowStartedAt
+    this.replace(next, persistTiming)
+    if (persistTiming) await this.flush()
+  }
+
   get(): SettingsFile {
     return this.current
   }
@@ -298,11 +343,11 @@ export class SettingsStore {
     return this.writer?.flush() ?? Promise.resolve()
   }
 
-  private replace(next: SettingsFile): SettingsFile {
+  private replace(next: SettingsFile, persist = true): SettingsFile {
     const changed = changedSections(this.current, next)
     if (changed.size === 0) return this.current
     this.current = next
-    this.save()
+    if (persist) this.save()
     for (const listener of this.listeners) {
       try {
         listener(next, changed)

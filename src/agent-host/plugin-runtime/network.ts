@@ -301,19 +301,16 @@ export function createHttpsTransport(options: HttpsTransportOptions = {}): HttpT
   const platform = options.platform ?? (process.platform as Platform)
   const lookup = options.lookup ?? publicLookup()
   return async (request) => {
-    // Node.js skips `lookup` when connecting directly to an IP literal, so reject non-public IP
-    // literals up front regardless of proxy settings.
-    const hostAddress = normalizeHost(request.url.hostname).split('%', 1)[0]!
-    if (isIP(hostAddress) !== 0 && !isPublicAddress(hostAddress)) {
-      throw new Error(`${request.url.hostname} is on this computer or a private network`)
+    // A proxy exclusion can turn a reserved hostname into a direct connection.
+    if (!isPublicHost(request.url.hostname)) {
+      throw new Error(
+        `${request.url.hostname} resolves to an address on this computer or a private network`,
+      )
     }
     if (request.signal.aborted) {
       throw abortReasonToError(request.signal.reason, request.url, { url: null, source: 'direct' })
     }
     const resolvedProxy = await resolveTransportProxy(request.url, options, platform)
-    if (resolvedProxy.url && !isPublicHost(request.url.hostname)) {
-      throw new Error(`${request.url.hostname} is on this computer or a private network`)
-    }
     if (request.signal.aborted) {
       throw abortReasonToError(request.signal.reason, request.url, resolvedProxy)
     }

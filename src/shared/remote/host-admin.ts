@@ -1,3 +1,4 @@
+import type { CredentialInput, CredentialMeta } from '@shared/approval-provider'
 // What an owner's device asks of a host beyond its sessions: the host's part of the settings and the
 // host-level actions of the Settings page. The remote host hands each call to its parent, the
 // desktop app's main process or the daemon, which runs it with the checks of the local page.
@@ -17,6 +18,7 @@ import {
   type SettingsFile,
   type SettingsPatch,
 } from '../settings'
+import { normalizeApprovalSettings } from '../approval'
 import type {
   ShareAccess,
   SharingConnectResult,
@@ -87,6 +89,7 @@ export const HOST_SETTING_KEYS = {
   updates: 'all',
   diagnostics: 'all',
   computerUse: 'all',
+  approval: 'all',
   usage: ['fromComputer'],
   remote: ['name', 'relayRegions'],
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
@@ -185,6 +188,8 @@ export interface HostSettingsPart {
    * 主机的 Computer use 设置；在旧版主机或不支持桌面控制的无头 daemon 上缺省为关闭。
    */
   computerUse?: SettingsFile['computerUse']
+  /** Unified approval interceptor settings; absent from older hosts. */
+  approval?: SettingsFile['approval']
 }
 
 type Keys = 'all' | readonly string[]
@@ -340,6 +345,10 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
     }
     if (section === 'computerUse') {
       next.computerUse = computerUseOf(value as HostSettingsPart['computerUse'] | undefined)
+      continue
+    }
+    if (section === 'approval') {
+      next.approval = normalizeApprovalSettings(value)
       continue
     }
     if (keys === 'all') {
@@ -638,6 +647,10 @@ export interface AccountAttachResult {
 export interface HostAdminContract {
   'settings.get': { params: undefined; result: HostSettingsPart }
   /** Refused unless every key it sets is the host's. */
+  'approvalSecrets.list': { params: Record<string, never>; result: CredentialMeta[] }
+  'approvalSecrets.upsert': { params: { input: CredentialInput }; result: CredentialMeta[] }
+  'approvalSecrets.delete': { params: { id: string }; result: CredentialMeta[] }
+  'approval.reloadPolicy': { params: Record<string, never>; result: HostSettingsPart }
   'settings.update': { params: { patch: SettingsPatch }; result: HostSettingsPart }
   /** Adds an agent to a multi-agent harness, in a folder on the host or a new one. */
   'settings.addAgent': {
@@ -833,6 +846,10 @@ export type HostAdminResult<M extends HostAdminMethod> = HostAdminContract[M]['r
 
 const METHODS: Record<HostAdminMethod, true> = {
   'settings.get': true,
+  'approvalSecrets.list': true,
+  'approvalSecrets.upsert': true,
+  'approvalSecrets.delete': true,
+  'approval.reloadPolicy': true,
   'settings.update': true,
   'settings.addAgent': true,
   'settings.renameAgent': true,
