@@ -6,6 +6,7 @@ import {
   compactionPoint,
   formatHistoryTurn,
   latestTurnReply,
+  latestWorkSessionReply,
   sideContext,
   threadTurns,
   trimTurnAssistant,
@@ -378,5 +379,80 @@ describe('history turn trimming and latest-turn reply extraction', () => {
       'Standalone reply',
     )
     expect(latestTurnReply([])).toBeNull()
+  })
+
+  it('latestWorkSessionReply preserves full report across wrap-up tools and injected system/from turns', () => {
+    const longReport =
+      'Implemented all 5 fixes across ACP, Bots, Composer, and Usage. All unit tests, lint, typecheck, and build checks passed with zero warnings.'
+
+    // 1. Long report + wrap-up tool + short closing line keeps the full report.
+    expect(
+      latestWorkSessionReply([
+        user('Execute plan'),
+        reply(longReport),
+        tool('remember', '{"title":"note"}', 'saved'),
+        reply('Memory updated.'),
+      ]),
+    ).toBe(`${longReport}\n\nMemory updated.`)
+
+    // 2. Trailing non-steered child completion report (`from.ended`) that only ran tools walks back to the previous turn's report.
+    const fromReportUser: ThreadEntry = {
+      kind: 'user',
+      id: `f${++counter}`,
+      content: [{ type: 'text', text: '[Session report]' }],
+      from: {
+        sessionId: 'child-1',
+        title: 'Child task',
+        ended: { agent: 'Antigravity', stopReason: 'end_turn' },
+      },
+    }
+    expect(
+      latestWorkSessionReply([
+        user('Execute plan'),
+        reply(longReport),
+        turnEnd(),
+        fromReportUser,
+        tool('archive_session', '{}', 'ok'),
+      ]),
+    ).toBe(longReport)
+
+    // 2b. Normal follow-up task message (`from` without `ended`/`event` and without `kettu`) MUST NOT cross back into Turn 1's report.
+    const followUpTaskUser: ThreadEntry = {
+      kind: 'user',
+      id: `fu${++counter}`,
+      content: [{ type: 'text', text: 'Now run a second follow-up check' }],
+      from: { sessionId: 'caller-1', title: 'Caller' },
+    }
+    expect(
+      latestWorkSessionReply([
+        user('Execute plan'),
+        reply(longReport),
+        turnEnd(),
+        followUpTaskUser,
+        tool('Read', '', 'ok'),
+      ]),
+    ).toBeNull()
+
+    // 3. Trailing non-steered `kettu` injected entry walks back to the previous turn's report.
+    const kettuUser: ThreadEntry = {
+      kind: 'user',
+      id: `k${++counter}`,
+      content: [{ type: 'text', text: 'Report limit reached' }],
+      kettu: true,
+    }
+    expect(
+      latestWorkSessionReply([user('Execute plan'), reply(longReport), turnEnd(), kettuUser]),
+    ).toBe(longReport)
+
+    // 4. Real user follow-up with no reply still returns null (does not leak stale turn).
+    expect(
+      latestWorkSessionReply([
+        user('Turn 1'),
+        reply(longReport),
+        turnEnd(),
+        user('Turn 2 real follow-up'),
+        tool('Read', '', 'ok'),
+      ]),
+    ).toBeNull()
   })
 })

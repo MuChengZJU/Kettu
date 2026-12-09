@@ -546,6 +546,7 @@ import {
   compactedTurns,
   historyPage,
   latestTurnReply,
+  latestWorkSessionReply,
   sideContext,
   threadTurns,
   type CarriedContext,
@@ -9193,6 +9194,17 @@ export class SessionManager {
   isSessionWorking(sessionId: string): boolean {
     const live = this.live.get(sessionId)
     if (!live) return false
+    return isWorkingSessionStatus(live.thread.session.status)
+  }
+
+  /**
+   * Returns whether a local session is actively executing a turn rather than idle-waiting on
+   * background work (where the next message steers directly into the waiting turn).
+   */
+  isSessionActivelyRunning(sessionId: string): boolean {
+    const live = this.live.get(sessionId)
+    if (!live) return false
+    if (live.thread.session.waitingBackground === true) return false
     return isWorkingSessionStatus(live.thread.session.status)
   }
 
@@ -27935,6 +27947,19 @@ export class SessionManager {
       )
       return null
     }
+  }
+
+  /** The best deliverable reply of a Bot work session, tolerant of trailing system/tool turns. */
+  async workReply(sessionId: string): Promise<string | null> {
+    const live = this.live.get(sessionId)
+    if (live) {
+      this.flushPatches(live)
+      return latestWorkSessionReply(threadEntries(live.thread))
+    }
+    const record = this.recordOf(sessionId)
+    const stored = await this.readThread(record)
+    if (!stored) return null
+    return latestWorkSessionReply(stored.entries.map((item) => item.entry))
   }
 
   /**
