@@ -492,6 +492,9 @@
   "comments": {
     "label": "和消息一起发出的评论",
     "header_other": "{{count}} 条评论 · 会和下面的话一起发出",
+    "pill_other": "{{count}} 条评论",
+    "expand": "展开 {{count}} 条评论",
+    "collapse": "收起评论",
     "removeAll": "全部移除",
     "remove": "移除第 {{number}} 条评论",
     "edit": "修改第 {{number}} 条评论",
