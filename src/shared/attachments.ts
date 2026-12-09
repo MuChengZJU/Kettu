@@ -7,6 +7,12 @@ export const ATTACHMENT_LIMIT = 20
 /** 单条消息随 prompt 内联发送的字节上限（含文本、内联小文本与 base64 图片；链接型大文件不计入）。 */
 export const PROMPT_BYTES = 20 * 1024 * 1024
 
+/** Single JSON-RPC line limit for Antigravity (`agy --acp`) stdin scanner. */
+export const ANTIGRAVITY_PROMPT_WIRE_BYTES = 65_536
+
+/** Safety headroom reserved for JSON-RPC framing, sessionId and trailing newline. */
+export const ANTIGRAVITY_RPC_ENVELOPE_BYTES = 1024
+
 /** An attachment's share of `PROMPT_BYTES`: base64 is a third larger than the bytes. */
 export function sentBytes(size: number): number {
   return Math.ceil((size * 4) / 3)
