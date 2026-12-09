@@ -7,6 +7,7 @@ import { Textarea } from '@renderer/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { usePane } from '@renderer/features/split/pane-context'
 import { formatShortcut, isMod } from '@renderer/lib/platform'
+import { randomId } from '@renderer/lib/random-id'
 import { cn } from '@renderer/lib/utils'
 import { addComment } from '@renderer/stores/reply-comments'
 import { useSettingsStore } from '@renderer/stores/settings'
@@ -286,7 +287,7 @@ export function ReplyToSelection({
     const comment = answer.trim()
     if (!passage || !comment) return
     addComment(sessionId, {
-      id: crypto.randomUUID(),
+      id: randomId(),
       entryId: passage.entryId,
       passage: passage.text,
       start: passage.start,

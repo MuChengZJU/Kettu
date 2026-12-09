@@ -2,6 +2,7 @@
 // range when the floating popover dismisses on outside click.
 
 import { create } from 'zustand'
+import { randomId } from '@renderer/lib/random-id'
 
 export interface FileReviewItem {
   id: string
@@ -51,7 +52,7 @@ export function addFileReview(
 ): FileReviewItem {
   const created: FileReviewItem = {
     ...item,
-    id: crypto.randomUUID(),
+    id: randomId(),
     createdAt: Date.now(),
   }
   useFileReviewsStore.setState((s) => {
