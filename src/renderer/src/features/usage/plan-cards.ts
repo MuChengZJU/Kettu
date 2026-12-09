@@ -1,6 +1,6 @@
 import type { AgentStatus, PlanLimit, ProviderBalance } from '@shared/agent-host'
 import type { AgentId, HarnessId } from '@shared/thread'
-import { windowParts } from '@shared/plan-limits'
+import { filterDisplayedPlanLimits, windowParts } from '@shared/plan-limits'
 import { joinPlanTier, planTier } from '@renderer/lib/plan-tier'
 import { planName } from '@shared/session-groups'
 import { limitLevel, orderPlanWindows, type LimitLevel } from '@renderer/lib/plan-limit'
@@ -189,6 +189,7 @@ export function usageCards(
   used: Readonly<Record<string, readonly AgentId[]>>,
   reads: Readonly<Partial<Record<string, LimitRead>>>,
   now: number,
+  options?: { hideGoogleClaudeGptLimits?: boolean },
 ): { cards: UsageCard[]; unreported: AgentStatus[]; limitsOff: AgentStatus[] } {
   const cards: UsageCard[] = []
   const unreportedCandidates: AgentStatus[] = []
@@ -232,14 +233,18 @@ export function usageCards(
         continue
       }
       const account = accountKey(agent)
-      const limits = newestLimits(readings, agent)
+      const rawLimits = newestLimits(readings, agent)
+      const limits = filterDisplayedPlanLimits(rawLimits, {
+        harnessId: agent.harnessId,
+        hideGoogleClaudeGpt: options?.hideGoogleClaudeGptLimits,
+      })
       const balances = agent.balances ?? []
-      const shown = limits.length > 0 || balances.length > 0 || usedHere.includes(agent.id)
+      const shown = rawLimits.length > 0 || balances.length > 0 || usedHere.includes(agent.id)
       if (!shown) continue
       // An API key or a gateway pays per request: with nothing read, it has no plan to wait for.
       const perRequest = agent.account?.kind === 'api_key' || agent.account?.kind === 'gateway'
       if (
-        limits.length === 0 &&
+        rawLimits.length === 0 &&
         balances.length === 0 &&
         (perRequest || !agent.capabilities.reports)
       ) {
@@ -250,6 +255,7 @@ export function usageCards(
         }
         continue
       }
+      if (rawLimits.length > 0 && limits.length === 0 && balances.length === 0) continue
       const key = account === null ? ownKey(hostId, agent.id) : accountCardKey(account)
       const same = cards.find((card) => card.key === key)
       if (same) {

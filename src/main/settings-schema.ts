@@ -671,6 +671,7 @@ const SECTION_FIELDS = {
     sidebar: oneOf('today', 'cost', 'limit', 'off'),
     limits: oneOf('used', 'left'),
     tokenUnit: oneOf(...TOKEN_UNITS),
+    hideGoogleClaudeGptLimits: isBoolean,
   },
   idleSessions: {
     release: oneOf(...IDLE_RELEASE_MODES),

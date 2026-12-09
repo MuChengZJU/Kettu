@@ -11,6 +11,7 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { AgentProvider, AgentStatus, ProviderBalance } from '@shared/agent-host'
+import { filterDisplayedPlanLimits } from '@shared/plan-limits'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { useRefresh } from '@renderer/components/refresh'
 import { Dialog, DialogClose } from '@renderer/components/ui/dialog'
@@ -421,8 +422,13 @@ function ProviderUsage({
   reading: boolean
   running: boolean
 }) {
+  const { useSettingsStore } = useHostScope()
   const { t } = useTranslation('settings')
-  const limits = newestLimits(usePlanReadings(), status)
+  const hideGoogleClaudeGpt = useSettingsStore((s) => s.settings.usage.hideGoogleClaudeGptLimits)
+  const limits = filterDisplayedPlanLimits(newestLimits(usePlanReadings(), status), {
+    harnessId: status.harnessId,
+    hideGoogleClaudeGpt,
+  })
   if (limits.length > 0) {
     return (
       <>

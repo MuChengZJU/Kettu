@@ -12,6 +12,7 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { AgentStatus, AgentTask, PlanLimit } from '@shared/agent-host'
+import { filterDisplayedPlanLimits } from '@shared/plan-limits'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { useRefresh } from '@renderer/components/refresh'
 import { FIX_URLS, type ProblemFix } from '@renderer/features/agents/harness-problem'
@@ -22,7 +23,7 @@ import { confirmCliUpdate } from '@renderer/features/updates/command-confirm-mod
 import { limitLabel, limitWindowName, mediumAgo } from '@renderer/lib/format'
 import { useLimitView } from '@renderer/hooks/use-limit-view'
 import { errorMessage } from '@renderer/lib/host'
-import { newestLimits } from '@renderer/lib/plan-readings'
+import { expiredLimitsSignature, newestLimits } from '@renderer/lib/plan-readings'
 import { limitLevel, limitPercent } from '@renderer/lib/plan-limit'
 import { useNow } from '@renderer/lib/use-now'
 import { openSignInPage, usePlanReadings } from '@renderer/stores/agents'
@@ -401,9 +402,10 @@ export function UsageGroup({
   reading: boolean
   running: boolean
 }) {
-  const { request } = useHostScope()
+  const { request, useSettingsStore } = useHostScope()
   const { t } = useTranslation(['settings', 'composer'])
   const view = useLimitView()
+  const hideGoogleClaudeGpt = useSettingsStore((s) => s.settings.usage.hideGoogleClaudeGptLimits)
   const now = useNow()
   const [act, busy, error] = useAction()
   const [expiredRefreshing, setExpiredRefreshing] = useState(false)
@@ -411,14 +413,15 @@ export function UsageGroup({
   const [refreshError, setRefreshError] = useState<string | null>(null)
   const readings = usePlanReadings()
   // The account's newest reading, which may be another host's.
-  const limits = newestLimits(readings, status)
+  const rawLimits = newestLimits(readings, status)
+  const limits = filterDisplayedPlanLimits(rawLimits, {
+    harnessId: status.harnessId,
+    hideGoogleClaudeGpt,
+  })
   const observed = Math.max(0, ...limits.map((l) => l.observedAt)) || null
   const readable = limitsReadable(status)
-  // 识别重置时刻已过但仍停留在旧快照的窗口，停留页面或刚进入页面时立刻自动补刷。
-  const expiredKey = limits
-    .filter((l) => l.resetsAt !== null && l.resetsAt <= now && l.observedAt < l.resetsAt)
-    .map((l) => `${l.window}@${l.resetsAt}`)
-    .join(',')
+  // 识别重置时刻已过但仍停留在旧快照的窗口，始终基于原始未过滤窗口触发自动补刷。
+  const expiredKey = expiredLimitsSignature(rawLimits, now)
   const lastExpiredRef = useRef<string | null>(null)
   useEffect(() => {
     if (!expiredKey) {

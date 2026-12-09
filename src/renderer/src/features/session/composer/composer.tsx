@@ -143,7 +143,13 @@ import { useBoxText, usePromptBox } from './use-prompt-box'
 import { useSessionFolder } from '@renderer/lib/session-folder'
 import { firstWaiting, pressWaitingCard } from '../waiting-card'
 import { inFlightQueuedSend, resolveEmptyComposerQueueSend, runQueuedSendNow } from '../queue-send'
-import { holdingLimit, limitsForModel, modelOptionForValue } from '@shared/plan-limits'
+import {
+  filterDisplayedPlanLimits,
+  holdingLimit,
+  limitsForModel,
+  modelOptionForValue,
+} from '@shared/plan-limits'
+import { useHideGoogleClaudeGptLimits } from '@renderer/hooks/use-limit-view'
 import { useNow } from '@renderer/lib/use-now'
 import { usePhoneWindow } from '@renderer/features/shell/narrow'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
@@ -548,6 +554,11 @@ export function Composer({
   const modelLimits = limitsForModel(limits ?? [], limitModel)
   const heldLimit = holdingLimit(limits ?? [], limitModel, now)
   const reached = heldLimit?.reached ? heldLimit.limit : undefined
+  const hideGoogleClaudeGpt = useHideGoogleClaudeGptLimits()
+  const displayedLimits = filterDisplayedPlanLimits(limits ?? [], {
+    harnessId: limitAgent?.harnessId,
+    hideGoogleClaudeGpt,
+  })
   // 待切换智能体或必须切换时，不沿用旧智能体上次回合留下的限额自动续跑倒计时。
   const continuesAt = useSessionsStore((s) => {
     if (pending || mustSwitch) return undefined
@@ -1732,7 +1743,7 @@ export function Composer({
                   estimates={agent?.capabilities.contextEstimates}
                   usage={session.usage}
                   context={session.context}
-                  limits={limits ?? []}
+                  limits={displayedLimits}
                   holding={modelLimits}
                   account={limitAgent?.account ?? null}
                   model={modelName}
