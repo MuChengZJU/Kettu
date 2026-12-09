@@ -11,6 +11,26 @@ import { useThreadsStore } from './threads'
 
 export type ReplyComment = DraftComment
 
+/** Pending comments above this count auto-collapse into a compact single-row pill. */
+export const AUTO_COLLAPSE_COMMENTS_THRESHOLD = 3
+
+/**
+ * Computes the next expanded state for a session's pending comments list:
+ * - `nextCount <= 3`: always expanded (0 is hidden by the caller).
+ * - Crossing from `<= 3` to `> 3` (including initial mount/session switch from `prevCount = 0`):
+ *   auto-collapses to `false`.
+ * - Staying `> 3`: preserves the user's current manual `prevExpanded` state.
+ */
+export function nextCommentsExpanded(
+  prevCount: number,
+  nextCount: number,
+  prevExpanded: boolean,
+): boolean {
+  if (nextCount <= AUTO_COLLAPSE_COMMENTS_THRESHOLD) return true
+  if (prevCount <= AUTO_COLLAPSE_COMMENTS_THRESHOLD) return false
+  return prevExpanded
+}
+
 interface ReplyCommentsStore {
   /** By session; a session not here has what its stored draft holds. */
   bySession: Record<string, ReplyComment[]>

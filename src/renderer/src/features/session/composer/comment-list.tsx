@@ -1,5 +1,5 @@
-import { useState, type KeyboardEvent } from 'react'
-import { Cancel01Icon } from '@hugeicons/core-free-icons'
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { ArrowDown01Icon, ArrowRight01Icon, Cancel01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { emitAppEvent } from '@renderer/app/events'
 import { Button } from '@renderer/components/ui/button'
@@ -8,8 +8,10 @@ import { Glyph } from '@renderer/features/shell/glyph'
 import { usePane } from '@renderer/features/split/pane-context'
 import { openFile } from '@renderer/stores/files'
 import {
+  AUTO_COLLAPSE_COMMENTS_THRESHOLD,
   editComment,
   hoverComment,
+  nextCommentsExpanded,
   removeComments,
   useReplyComments,
   type ReplyComment,
@@ -22,7 +24,55 @@ import {
 export function CommentList({ sessionId }: { sessionId: string }) {
   const { t } = useTranslation('composer')
   const comments = useReplyComments(sessionId)
+  const [expanded, setExpanded] = useState(() => nextCommentsExpanded(0, comments.length, true))
+  const prevRef = useRef<{ sessionId: string; count: number }>({
+    sessionId,
+    count: comments.length,
+  })
+
+  useEffect(() => {
+    const prev = prevRef.current
+    const prevCount = prev.sessionId === sessionId ? prev.count : 0
+    if (prev.sessionId !== sessionId || prev.count !== comments.length) {
+      prevRef.current = { sessionId, count: comments.length }
+      setExpanded((current) =>
+        nextCommentsExpanded(
+          prevCount,
+          comments.length,
+          prev.sessionId === sessionId ? current : true,
+        ),
+      )
+      if (
+        comments.length > AUTO_COLLAPSE_COMMENTS_THRESHOLD &&
+        prevCount <= AUTO_COLLAPSE_COMMENTS_THRESHOLD
+      ) {
+        hoverComment(null)
+      }
+    }
+  }, [sessionId, comments.length])
+
   if (comments.length === 0) return null
+
+  const collapsible = comments.length > AUTO_COLLAPSE_COMMENTS_THRESHOLD
+  const isCollapsed = collapsible && !expanded
+
+  if (isCollapsed) {
+    return (
+      <div className="ks-comments-pill-wrap" data-composer-own="">
+        <button
+          type="button"
+          className="ks-comments-pill animate-in fade-in animation-duration-(--duration-fast) motion-reduce:animate-none"
+          aria-expanded={false}
+          aria-label={t('comments.expand', { count: comments.length })}
+          onClick={() => setExpanded(true)}
+        >
+          <Glyph icon={ArrowRight01Icon} size={13} />
+          <span>{t('comments.pill', { count: comments.length })}</span>
+        </button>
+      </div>
+    )
+  }
+
   return (
     <section
       className="ks-comments animate-in fade-in animation-duration-(--duration-fast) motion-reduce:animate-none"
@@ -30,9 +80,27 @@ export function CommentList({ sessionId }: { sessionId: string }) {
       data-composer-own=""
     >
       <div className="ks-comments__head">
-        <p className="min-w-0 flex-1 truncate">
-          {t('comments.header', { count: comments.length })}
-        </p>
+        {collapsible ? (
+          <button
+            type="button"
+            className="ks-comments__toggle min-w-0 flex-1"
+            aria-expanded={true}
+            aria-label={t('comments.collapse')}
+            onClick={() => {
+              hoverComment(null)
+              setExpanded(false)
+            }}
+          >
+            <Glyph icon={ArrowDown01Icon} size={13} />
+            <span className="min-w-0 truncate">
+              {t('comments.header', { count: comments.length })}
+            </span>
+          </button>
+        ) : (
+          <p className="min-w-0 flex-1 truncate">
+            {t('comments.header', { count: comments.length })}
+          </p>
+        )}
         <Button variant="quiet" size="xs" onClick={() => removeComments(sessionId)}>
           {t('comments.removeAll')}
         </Button>
