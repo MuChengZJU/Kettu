@@ -414,6 +414,11 @@
       "locale": "Follow language",
       "kmb": "K / M / B"
     },
+    "hideGoogleClaudeGptLimits": {
+      "name": "Hide Claude & GPT quota on Antigravity and Gemini",
+      "description": "Hides the Claude and GPT meters on Antigravity and Gemini plans in Usage, the sidebar, the composer and Settings. Low-quota warnings and model limits still apply.",
+      "keywords": "antigravity gemini claude gpt plan limits quota pool hide"
+    },
     "clear": {
       "name": "Clear Kettu’s record",
       "description": "Deletes what Kettu counted. Agents’ own logs stay.",

@@ -2291,6 +2291,17 @@ const ENTRIES = {
       choices(TOKEN_UNITS, (unit) => `usage:settings.tokenUnit.${unit}`),
     ),
   },
+  'usage.hide-google-claude-gpt-limits': {
+    section: 'usage',
+    row: 'hide-google-claude-gpt-limits',
+    group: 'usage:settings.groups.display',
+    name: 'usage:settings.hideGoogleClaudeGptLimits.name',
+    description: 'usage:settings.hideGoogleClaudeGptLimits.description',
+    keywords: 'usage:settings.hideGoogleClaudeGptLimits.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag('usage', 'hideGoogleClaudeGptLimits', (file) => file.usage.hideGoogleClaudeGptLimits),
+  },
   'usage.clear-record': {
     section: 'usage',
     row: 'clear-record',

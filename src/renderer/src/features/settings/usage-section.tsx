@@ -241,6 +241,23 @@ export function TokenUnitChoice() {
   )
 }
 
+export function HideGoogleClaudeGptLimits() {
+  const { useSettingsStore } = useHostScope()
+  const { t } = useTranslation('usage')
+  const checked = useSettingsStore((s) => s.settings.usage.hideGoogleClaudeGptLimits)
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={t('settings.hideGoogleClaudeGptLimits.name')}
+        checked={checked}
+        onChange={(hideGoogleClaudeGptLimits) => apply({ usage: { hideGoogleClaudeGptLimits } })}
+      />
+    </>
+  )
+}
+
 export function ClearRecord() {
   const { useUsageStore, request } = useHostScope()
   const { t } = useTranslation(['usage', 'common', 'settings'])

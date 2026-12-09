@@ -1156,7 +1156,8 @@ function PlanLimitsWidget({
   const agents = useTrayStore((s) => s.agents)
   const others = useTrayStore((s) => s.hostAgents)
   const limitView = useTrayStore((s) => s.settings!.usage.limits)
-  const limits = limitsView(agents, others, now)
+  const hideGoogleClaudeGptLimits = useTrayStore((s) => s.settings!.usage.hideGoogleClaudeGptLimits)
+  const limits = limitsView(agents, others, now, { hideGoogleClaudeGptLimits })
   const stale = limits.readAt !== null && now - limits.readAt >= LIMITS_FADE_MS
 
   const openUsage = () => {

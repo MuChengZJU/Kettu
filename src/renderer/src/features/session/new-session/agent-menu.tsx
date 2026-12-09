@@ -59,7 +59,8 @@ import { listedInstalled } from '@renderer/features/agents/readiness'
 import { Ring } from '@renderer/features/session/composer/usage'
 import { planReset } from '@renderer/features/sidebar/plan-usage'
 import { confirmCliUpdate } from '@renderer/features/updates/command-confirm-model'
-import { limitsForModel } from '@shared/plan-limits'
+import { filterDisplayedPlanLimits, limitsForModel } from '@shared/plan-limits'
+import { useHideGoogleClaudeGptLimits } from '@renderer/hooks/use-limit-view'
 import { tightestLimit } from '@shared/session-groups'
 import { useLimitView } from '@renderer/hooks/use-limit-view'
 import { limitLabel } from '@renderer/lib/format'
@@ -726,7 +727,11 @@ function RailRow({ status, model }: { status: AgentStatus; model: ConfigOption |
   const { t } = useTranslation('session')
   const now = useNow()
   const readings = usePlanReadings()
-  const limits = limitsForModel(limitsOf(status, newestLimits(readings, status), model), model)
+  const hideGoogleClaudeGpt = useHideGoogleClaudeGptLimits()
+  const limits = filterDisplayedPlanLimits(
+    limitsForModel(limitsOf(status, newestLimits(readings, status), model), model),
+    { harnessId: status.harnessId, hideGoogleClaudeGpt },
+  )
   const limit = tightestLimit(limits, now)
   const need = agentNeed(status)
   const reason = need === 'update' || need === 'blocked' ? harnessProblem(status)?.reason : null

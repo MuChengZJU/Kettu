@@ -9,7 +9,7 @@ import { Icon, Popover } from '@renderer/components/affect/app-shell'
 import { LimitViewSwitch } from '@renderer/components/plan-limit-view'
 import { PlanRings } from '@renderer/components/plan-rings'
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/components/ui/hover-card'
-import { useLimitView } from '@renderer/hooks/use-limit-view'
+import { useHideGoogleClaudeGptLimits, useLimitView } from '@renderer/hooks/use-limit-view'
 import { balanceLabel, planBalance, windowShort } from '@renderer/lib/format'
 import { botHost, errorMessage } from '@renderer/lib/host'
 import { shownPercent } from '@renderer/lib/plan-limit'
@@ -132,15 +132,16 @@ function useAccountsWithLimits(): AccountAgent[] {
   const shown = useShownHostAgents()
   const readings = usePlanReadings()
   const activeHost = useActiveHostId()
+  const hideGoogleClaudeGptLimits = useHideGoogleClaudeGptLimits()
   return useMemo(() => {
-    const withLimits = accountAgents(shown, readings).filter(
+    const withLimits = accountAgents(shown, readings, { hideGoogleClaudeGptLimits }).filter(
       (a) =>
         a.limits.length > 0 ||
         (a.agent.balances?.length ?? 0) > 0 ||
         (a.agent.providers?.some((p) => (p.usage?.limits.length ?? 0) > 0) ?? false),
     )
     return focusUnidentifiedAccounts(withLimits, activeHost)
-  }, [shown, readings, activeHost])
+  }, [shown, readings, activeHost, hideGoogleClaudeGptLimits])
 }
 
 /** 解析当前聚焦会话、Bot 对话或新建会话对应的目标 Agent，以及当前视图是否面向某个 Agent。 */
