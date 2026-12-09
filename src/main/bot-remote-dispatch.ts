@@ -25,7 +25,7 @@ import type { Platform } from '@shared/platform'
 import { isPortError } from '@shared/port-rpc'
 import type { PathCompletion } from '@shared/remote/host-admin'
 import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
-import { SESSION_SCOPE_FEATURE } from '@shared/remote/protocol'
+import { APPROVAL_ENGINE_FEATURE, SESSION_SCOPE_FEATURE } from '@shared/remote/protocol'
 import type { SessionSnapshot } from '@shared/thread'
 
 export type BotDispatchRemoteCall = Extract<BotRemoteCall, { kind: 'dispatch_session' }>
@@ -90,6 +90,7 @@ export async function listRemoteBotTargets(params: {
         self: false,
         projects,
         agents,
+        approvalManaged: remoteHostHasManagedApproval(h),
         load: { cpuPct: null, memPct: null, workingSessions },
       }
     }),
@@ -102,6 +103,31 @@ export function remoteHostSupportsSessionScope(host: HostStatus | undefined): bo
     host?.connection.state === 'online' &&
     host.connection.features?.includes(SESSION_SCOPE_FEATURE) === true
   )
+}
+
+/** Whether the connected remote host advertises unified approval interceptor protocol support. */
+export function remoteHostSupportsApprovalEngine(host: HostStatus | undefined): boolean {
+  return (
+    host?.connection.state === 'online' &&
+    host.connection.features?.includes(APPROVAL_ENGINE_FEATURE) === true
+  )
+}
+
+/**
+ * Whether the connected remote host is actively enforcing the unified approval interceptor
+ * (optionally checked for a specific harness). Distinguishes protocol support from live config.
+ */
+export function remoteHostHasManagedApproval(
+  host: HostStatus | undefined,
+  harness?: string,
+): boolean {
+  if (!remoteHostSupportsApprovalEngine(host)) return false
+  if (host?.connection.state !== 'online') return false
+  const approval = host.connection.approval
+  if (!approval) return false
+  if (!approval.enabled) return false
+  if (harness) return approval.managedHarnesses.includes(harness as never)
+  return approval.managedHarnesses.length > 0
 }
 
 /**
@@ -443,27 +469,38 @@ export async function readRemoteBotWorkRequests(params: {
   const { call, callHost } = params
   const res = (await callHost(call.hostId, 'sessions.requests', {
     sessionId: call.sessionId,
-  })) as { entries?: unknown[] }
+  })) as { entries?: unknown[] } | unknown[]
+  if (Array.isArray(res)) return { ok: true, data: res }
   return { ok: true, data: Array.isArray(res?.entries) ? res.entries : [] }
 }
 
 /** Answers a pending permission request on a remote Bot work session. */
 export async function respondRemoteBotPermission(params: {
   call: BotRespondPermissionRemoteCall
+  host?: HostStatus
   callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
 }): Promise<BotRemoteAnswer> {
-  const { call, callHost } = params
-  const payload = {
+  const { call, host, callHost } = params
+  const legacyPayload = {
     sessionId: call.sessionId,
     requestId: call.requestId,
     ...call.answer,
   }
+  const upgradedPayload =
+    remoteHostSupportsApprovalEngine(host) &&
+    (call.actor !== undefined || call.device !== undefined)
+      ? {
+          ...legacyPayload,
+          ...(call.actor !== undefined ? { actor: call.actor } : {}),
+          ...(call.device !== undefined ? { answeredByDevice: call.device } : {}),
+        }
+      : legacyPayload
   try {
-    const res = await callHost(call.hostId, 'sessions.toolRespondPermission', payload)
+    const res = await callHost(call.hostId, 'sessions.toolRespondPermission', upgradedPayload)
     return { ok: true, data: res }
   } catch (error) {
     if (!isUnknownRemoteMethod(error)) throw error
-    await callHost(call.hostId, 'permissions.respond', payload)
+    await callHost(call.hostId, 'permissions.respond', legacyPayload)
     return { ok: true, data: null }
   }
 }
@@ -543,8 +580,11 @@ export async function readRemoteBotSessionReply(params: {
   })) as SessionSnapshot
   let reply = latestWorkSessionReply(snap.entries ?? [])
   if (!reply) {
-    const inspected = await callHost(call.hostId, 'sessions.toolInspect', { sessionId: call.sessionId }).catch(() => null) as { lastReply?: string } | null
-    if (typeof inspected?.lastReply === 'string' && inspected.lastReply.trim()) reply = inspected.lastReply
+    const inspected = (await callHost(call.hostId, 'sessions.toolInspect', {
+      sessionId: call.sessionId,
+    }).catch(() => null)) as { lastReply?: string } | null
+    if (typeof inspected?.lastReply === 'string' && inspected.lastReply.trim())
+      reply = inspected.lastReply
   }
   return { ok: true, data: reply }
 }
@@ -621,7 +661,11 @@ export async function handleBotRemoteCall(params: {
       case 'read_work_requests':
         return await readRemoteBotWorkRequests({ call, callHost })
       case 'respond_permission':
-        return await respondRemoteBotPermission({ call, callHost })
+        return await respondRemoteBotPermission({
+          call,
+          host: hosts.find((h) => h.id === call.hostId),
+          callHost,
+        })
       case 'work_delivery':
         return await remoteBotWorkDelivery({ call, callHost })
       case 'copy_work_session':

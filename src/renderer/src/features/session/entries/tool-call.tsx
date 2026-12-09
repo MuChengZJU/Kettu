@@ -121,6 +121,14 @@ export function StepCard({
         : t('permission.answer.allowedWithinBotUnnamed')
     } else if (note === undefined && scopedBy === 'routine') {
       note = t('permission.answer.allowedByRoutine')
+    } else if (note === undefined && scopedBy === 'policy') {
+      const policyNote =
+        typeof entry.permissionResult === 'object' && entry.permissionResult !== null
+          ? entry.permissionResult.policyNote
+          : undefined
+      note = policyNote
+        ? t('permission.answer.allowedByPolicyWithNote', { note: policyNote })
+        : t('permission.answer.allowedByPolicy')
     }
     return (
       <ToolCallCard

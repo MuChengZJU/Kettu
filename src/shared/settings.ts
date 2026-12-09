@@ -1,7 +1,9 @@
+import type { TierConfig } from './approval-provider'
 import type { BrowserEngineMode, BrowserIdleDetachMode } from './browser'
 import type { ComputerUseSettings } from './computer-use'
 import { DEFAULT_EXTERNAL_MCP_SETTINGS, type ExternalMcpSettings } from './external-mcp'
 import { AUTOFIX_MAX_FAILURES } from './autofix'
+import { DEFAULT_APPROVAL_SETTINGS, type ApprovalSettings } from './approval'
 import { DEFAULT_BOT_GLOBAL_SETTINGS, type BotGlobalSettings } from './bots'
 import type { IdleSessionsSettings } from './idle-release'
 import type { KettuBuiltinGroup } from './kettu-builtin'
@@ -306,6 +308,8 @@ export interface SettingsFile {
   startedSessions: StartedSessionLimits
   // Host-wide Bot concurrency cap and agent handoff toggle.
   bots: BotGlobalSettings
+  // Unified approval interceptor configuration.
+  approval: ApprovalSettings
   // source: where updates come from; GitHub only never reaches Kettu's download service.
   updates: { automatic: 'download' | 'restart' | 'notify' | 'off'; source: 'auto' | 'github' }
   privacy: { hideAccount: boolean } // kept so older files still parse; loading turns it off
@@ -736,6 +740,13 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   },
   startedSessions: { ...DEFAULT_STARTED_LIMITS },
   bots: { ...DEFAULT_BOT_GLOBAL_SETTINGS },
+  approval: {
+    ...DEFAULT_APPROVAL_SETTINGS,
+    managedHarnesses: [...DEFAULT_APPROVAL_SETTINGS.managedHarnesses],
+    trustedMcpServers: [...DEFAULT_APPROVAL_SETTINGS.trustedMcpServers],
+    allowedCommandPrefixes: [...DEFAULT_APPROVAL_SETTINGS.allowedCommandPrefixes],
+    forceAskPatterns: [...DEFAULT_APPROVAL_SETTINGS.forceAskPatterns],
+  },
   updates: { automatic: 'download', source: 'auto' },
   privacy: { hideAccount: false },
   diagnostics: { verboseUntil: null },
@@ -856,6 +867,10 @@ export interface SettingsPatch {
   workflow?: Partial<SettingsFile['workflow']>
   startedSessions?: Partial<SettingsFile['startedSessions']>
   bots?: Partial<BotGlobalSettings>
+  approval?: Omit<Partial<ApprovalSettings>, 'rules' | 'smart' | 'shadowStartedAt'> & {
+    rules?: Partial<ApprovalSettings['rules']>
+    smart?: { shadowMode?: boolean; tier1?: Partial<TierConfig>; tier2?: Partial<TierConfig> }
+  }
   updates?: Partial<SettingsFile['updates']>
   privacy?: Partial<SettingsFile['privacy']>
   diagnostics?: Partial<SettingsFile['diagnostics']>
@@ -904,6 +919,7 @@ export interface HostSettings {
   workflow: SettingsFile['workflow']
   startedSessions: SettingsFile['startedSessions']
   bots?: BotGlobalSettings
+  approval?: ApprovalSettings
   usage: { fromComputer: boolean }
   sessionTitles: boolean // write a title for a session its agent leaves untitled
   promptSuggestions: boolean // ask the agent for a guess at the next message after each turn

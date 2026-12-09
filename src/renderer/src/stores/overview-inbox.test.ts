@@ -145,6 +145,16 @@ describe('entryToInboxItem & batch eligibility', () => {
     })
   })
 
+  it('keeps sealed and user-only cards out of the batch even with safe risk', () => {
+    for (const policy of [{ manualOnce: true }, { allowedActors: ['user'] }] as const) {
+      const entry = makeToolEntry({
+        permission: { requestId: 'sealed', options: STD_OPTIONS, risk: 'safe', ...policy },
+      })
+      const item = entryToInboxItem(entry, makeSummary(), 5000)
+      expect(item?.batchOptions).toBeNull()
+    }
+  })
+
   it('excludes risky and destructive permissions from batch eligibility', () => {
     const summary = makeSummary()
     const risky = entryToInboxItem(

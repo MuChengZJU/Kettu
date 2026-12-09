@@ -90,9 +90,11 @@ export function reduceWebHost(
         name: host.name,
         platform: host.platform,
         version: host.version,
-        connection: previous.address
-          ? { state: 'online', address: previous.address }
-          : { state: 'online', relay },
+        connection: {
+          state: 'online',
+          ...(previous.address ? { address: previous.address } : { relay }),
+          features: state.welcome.features,
+        },
         lastOnlineAt: now,
         device: { id: device.id, name: device.name },
         account: account ?? null,

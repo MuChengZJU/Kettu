@@ -1707,6 +1707,7 @@ function permissionResponseParams(params: unknown): HostParams<'permissions.resp
   if (o.optionId !== undefined) {
     return {
       ...base,
+      ...(optionalFlag(o, 'batch') ? { batch: true } : {}),
       optionId: string(o, 'optionId', ID_CHARS),
       ...(o.note === undefined ? {} : { note: noteText(o.note) }),
     }
@@ -2421,6 +2422,19 @@ export function createValidators(platform: Platform): Validators {
   }
 
   return {
+    'approval.testProvider': (params) => {
+      const o = fields(params)
+      if (Object.keys(o).length !== 1 || (o.configId !== 'tier1' && o.configId !== 'tier2'))
+        throw invalidParams('Expected a saved approval configuration ID')
+      return { configId: o.configId }
+    },
+    'approval.listSessionGrants': () => ({}),
+    'approval.revokeSessionGrant': (params) => ({
+      grantId: string(fields(params), 'grantId', ID_CHARS),
+    }),
+    'approval.revokeSessionGrants': (params) => ({
+      sessionId: string(fields(params), 'sessionId', ID_CHARS),
+    }),
     'agents.list': none,
     'agents.check': (params) => {
       const o = params === undefined || params === null ? {} : fields(params)
@@ -3918,7 +3932,30 @@ export function createValidators(platform: Platform): Validators {
       return { sessionId: sessionId(o), title: o.title === null ? null : string(o, 'title', 200) }
     },
     'sessions.toolMarkRead': session,
-    'sessions.toolRespondPermission': (params) => permissionResponseParams(params),
+    'sessions.toolRespondPermission': (params) => {
+      const base = permissionResponseParams(params)
+      const o = fields(params)
+      let actor: 'user' | 'bot' | 'relay' | undefined
+      if (o.actor !== undefined) {
+        if (o.actor !== 'user' && o.actor !== 'bot' && o.actor !== 'relay') {
+          throw invalidParams('actor must be user, bot, or relay')
+        }
+        actor = o.actor
+      }
+      let answeredByDevice: { id: string; name: string } | undefined
+      if (o.answeredByDevice !== undefined) {
+        const d = fields(o.answeredByDevice)
+        answeredByDevice = {
+          id: string(d, 'id', ID_CHARS),
+          name: string(d, 'name', 200),
+        }
+      }
+      return {
+        ...base,
+        ...(actor !== undefined ? { actor } : {}),
+        ...(answeredByDevice !== undefined ? { answeredByDevice } : {}),
+      }
+    },
     'sessions.copyBotWork': session,
     'sessions.deleteBotWork': session,
     'sessions.botWorkDelivery': (params) => {

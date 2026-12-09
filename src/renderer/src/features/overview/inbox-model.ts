@@ -149,7 +149,13 @@ export function batchOptionsOf(
   permission: PendingPermission | null | undefined,
   isPlainPermission: boolean,
 ): BatchPermissionOptions | null {
-  if (!isPlainPermission || !permission) return null
+  if (
+    !isPlainPermission ||
+    !permission ||
+    permission.manualOnce ||
+    (permission.allowedActors && !permission.allowedActors.includes('batch_session_gate'))
+  )
+    return null
   if (permissionRiskOf(toolKind, permission) !== 'safe') return null
   const allowOnce = permission.options.find((option) => option.kind === 'allow_once')
   const deny =

@@ -306,6 +306,7 @@ import type {
   CommandOrigin,
   StopReason,
   ThreadEntry,
+  FromDevice,
   ToolEntry,
   ToolKind,
   UserContent,
@@ -1626,6 +1627,16 @@ export interface DiagnosticsBundle {
 /** Every request the agent host accepts, keyed by method name. */
 export interface HostContract {
   'agents.list': { params: void; result: AgentStatus[] }
+  'approval.testProvider': {
+    params: { configId: 'tier1' | 'tier2' }
+    result: { ok: boolean; latencyMs: number | null }
+  }
+  'approval.listSessionGrants': {
+    params: Record<string, never>
+    result: { id: string; sessionId: string; label: string; policyVersion: number }[]
+  }
+  'approval.revokeSessionGrant': { params: { grantId: string }; result: boolean }
+  'approval.revokeSessionGrants': { params: { sessionId: string }; result: void }
   'agents.check': { params: { agentId?: AgentId }; result: AgentStatus[] }
   'agents.reloadEnvironment': { params: void; result: AgentStatus[] }
   // Detects again, then names the harnesses whose user program is found, in the order to add them.
@@ -2876,6 +2887,8 @@ export interface HostContract {
       note?: string
       answers?: QuestionAnswer[]
       values?: FormValues
+      actor?: 'user' | 'bot' | 'relay'
+      answeredByDevice?: FromDevice
     }
     result: { permissionResult: NonNullable<ToolEntry['permissionResult']> }
   }
@@ -2994,6 +3007,7 @@ export interface HostContract {
   // `values` submits an MCP server's form. `note` goes with an option that takes one.
   'permissions.respond': {
     params: {
+      batch?: boolean
       sessionId: string
       requestId: string
       optionId?: string
@@ -3735,6 +3749,10 @@ export const REMOVED_PLUGIN_METHODS = [
 
 export const HOST_METHODS = [
   'agents.list',
+  'approval.testProvider',
+  'approval.listSessionGrants',
+  'approval.revokeSessionGrant',
+  'approval.revokeSessionGrants',
   'agents.check',
   'agents.reloadEnvironment',
   'agents.detectedPrograms',

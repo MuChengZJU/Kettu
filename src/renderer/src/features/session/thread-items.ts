@@ -106,7 +106,12 @@ function charOf(entry: ThreadEntry | undefined): string {
   // An answered request keeps its folded card, so it stands on its own as the request did; a
   // routine's own answer is the routine's, and folds as work.
   const result = entry.permissionResult
-  if (result && (typeof result !== 'object' || result.by !== 'routine')) return 'r'
+  if (
+    result &&
+    (typeof result !== 'object' || (result.by !== 'routine' && result.by !== 'policy'))
+  ) {
+    return 'r'
+  }
   if (
     entry.status === 'completed' &&
     (entry.toolKind === 'read' ||

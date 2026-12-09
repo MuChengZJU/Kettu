@@ -25,6 +25,7 @@ import {
 } from './routines'
 import type {
   FormValues,
+  FromDevice,
   FromSession,
   QuestionAnswer,
   SessionInterrupted,
@@ -1728,6 +1729,8 @@ export interface BotHostTarget {
    * (excluding prepared, routine, and task sessions) whose status is starting, running,
    * or awaiting_permission, identically across the local Home Host and remote hosts.
    */
+  /** Whether this host advertises unified approval interceptor support. */
+  approvalManaged?: boolean
   load: { cpuPct: number | null; memPct: number | null; workingSessions: number } | null
 }
 
@@ -1973,6 +1976,8 @@ export type BotRemoteCall =
       sessionId: string
       requestId: string
       answer: BotWorkPermissionAnswer
+      actor?: 'user' | 'bot' | 'relay'
+      device?: FromDevice
     }
   | { kind: 'copy_work_session'; hostId: string; sessionId: string }
   | { kind: 'session_state'; hostId: string; sessionId: string }

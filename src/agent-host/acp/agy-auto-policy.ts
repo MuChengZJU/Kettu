@@ -735,13 +735,22 @@ export interface AgyAskRule {
   readonly target: string
 }
 
-const RULE_SYNTAX = /^([a-z_]+)\((.*)\)$/s
+const RULE_SYNTAX = /^([a-zA-Z_][a-zA-Z0-9_]*)\((.*)\)$/s
+const BARE_MCP_RULE_SYNTAX = /^mcp_([a-zA-Z0-9_/*-]+)$/
 
-/** 解析 agy 权限规则字符串（如 `command(git push)`、`write_file(src/)`、`mcp(github/*)`）。 */
+/** 解析 agy 权限规则字符串（如 `command(git push)`、`write_file(src/)`、`mcp(github/*)`、`mcp_agy-fast_fast_*`）。 */
 export function parseAgyRule(raw: string): AgyAskRule | null {
-  const match = RULE_SYNTAX.exec(raw.trim())
-  if (!match) return null
-  return { action: match[1]!, target: match[2]! }
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const match = RULE_SYNTAX.exec(trimmed)
+  if (match) {
+    return { action: match[1]!.toLowerCase(), target: match[2]! }
+  }
+  const bareMcp = BARE_MCP_RULE_SYNTAX.exec(trimmed)
+  if (bareMcp) {
+    return { action: 'mcp', target: bareMcp[1]! }
+  }
+  return null
 }
 
 /** 检查命令字符串是否命中 `command(...)` / `unsandboxed(...)` 规则。 */
@@ -816,29 +825,45 @@ function matchesUrlRule(rawUrl: string, target: string): boolean {
   }
 }
 
-/** 按文件 mtime 缓存读取 agy settings.json 中的 `permissions.ask` 规则列表。 */
+export interface AgyUserPermissionRuleSet {
+  readonly ask: readonly AgyAskRule[]
+  readonly allow: readonly AgyAskRule[]
+}
+
+/** 按文件 mtime 缓存读取 agy settings.json 中的 `permissions.ask` 与 `permissions.allow` 规则列表。 */
 export class AgyUserAskRules {
-  private readonly cache = new Map<string, { mtimeMs: number; rules: AgyAskRule[] }>()
+  private readonly cache = new Map<
+    string,
+    { mtimeMs: number; ask: AgyAskRule[]; allow: AgyAskRule[] }
+  >()
 
   async read(home?: string): Promise<readonly AgyAskRule[]> {
+    return (await this.readRules(home)).ask
+  }
+
+  async readRules(home?: string): Promise<AgyUserPermissionRuleSet> {
     const base = home ?? os.homedir()
     const file = path.join(base, '.gemini', 'antigravity-cli', 'settings.json')
     try {
       const info = await stat(file)
       const hit = this.cache.get(file)
-      if (hit && hit.mtimeMs === info.mtimeMs) return hit.rules
+      if (hit && hit.mtimeMs === info.mtimeMs) return { ask: hit.ask, allow: hit.allow }
       const raw = JSON.parse(await readFile(file, 'utf8')) as unknown
       const perms = record(record(raw)?.permissions)
-      const ask = Array.isArray(perms?.ask) ? perms.ask : []
-      const rules = ask
-        .filter((item): item is string => typeof item === 'string')
-        .map(parseAgyRule)
-        .filter((rule): rule is AgyAskRule => rule !== null)
-      this.cache.set(file, { mtimeMs: info.mtimeMs, rules })
-      return rules
+      const parseList = (list: unknown): AgyAskRule[] =>
+        Array.isArray(list)
+          ? list
+              .filter((item): item is string => typeof item === 'string')
+              .map(parseAgyRule)
+              .filter((rule): rule is AgyAskRule => rule !== null)
+          : []
+      const ask = parseList(perms?.ask)
+      const allow = parseList(perms?.allow)
+      this.cache.set(file, { mtimeMs: info.mtimeMs, ask, allow })
+      return { ask, allow }
     } catch {
       this.cache.delete(file)
-      return []
+      return { ask: [], allow: [] }
     }
   }
 }
@@ -2762,9 +2787,35 @@ function tokenizeToolName(name: string): string[] {
     .filter(Boolean)
 }
 
-/** 从 `mcp_<server>_<tool>` 提取 `<server>` 和 `<tool>`（若无法唯一拆分则将整段作为工具部分）。 */
+const KNOWN_UNDERSCORE_MCP_SERVERS: readonly { prefix: string; canonical: string }[] = [
+  { prefix: 'agy-fast_fast_', canonical: 'agy-fast' },
+  { prefix: 'agy_fast_fast_', canonical: 'agy-fast' },
+  { prefix: 'agy-fast_', canonical: 'agy-fast' },
+  { prefix: 'agy_fast_', canonical: 'agy-fast' },
+  { prefix: `${SERVICE_NAME}_`, canonical: SERVICE_NAME },
+]
+
+const AGY_FAST_KNOWN_TOOLS = new Set([
+  'batch_search',
+  'read_slices',
+  'quick_outline',
+  'apply_edits',
+  'run_checks',
+])
+
+/** 从 `mcp_<server>_<tool>` 提取 `<server>` 和 `<tool>`（正确归一 `agy-fast_fast_*` 等含下划线服务名）。 */
 function splitMcpName(agyName: string): { server: string; tool: string } {
   const rest = agyName.slice('mcp_'.length)
+  for (const entry of KNOWN_UNDERSCORE_MCP_SERVERS) {
+    if (rest.startsWith(entry.prefix) && rest.length > entry.prefix.length) {
+      let tool = rest.slice(entry.prefix.length)
+      if (entry.canonical === 'agy-fast' && tool.startsWith('fast_')) {
+        const stripped = tool.slice('fast_'.length)
+        if (AGY_FAST_KNOWN_TOOLS.has(stripped)) tool = stripped
+      }
+      return { server: entry.canonical, tool }
+    }
+  }
   const sep = rest.indexOf('_')
   if (sep <= 0) return { server: '', tool: rest }
   return { server: rest.slice(0, sep), tool: rest.slice(sep + 1) }
@@ -2995,25 +3046,25 @@ export function evaluateAgyPermission(
     }
   }
 
-  // 2. 命中用户在当前会话主动授予的「本会话总是允许」规则。
-  if (ctx.sessionGrants && matchesSessionGrant(toolCall, ctx)) {
-    return { action: 'allow', source: 'session_grant' }
-  }
-
-  // 3. 非 Auto 模式：不替用户自动批准，但计算风险等级与可用的「本会话总是允许」选项。
-  if (!ctx.autoMode) {
-    return evaluateAskMetadata(toolCall, ctx)
-  }
-
-  // 4. Auto 模式下，若命中用户自己在 agy settings.json 中配置的 permissions.ask，绝不绕过。
+  // 2. 若命中用户自己在 agy settings.json 中配置的 permissions.ask，优先于会话授权与自动放行。
   if (matchesUserAskRules(toolCall, ctx)) {
     const meta = evaluateAskMetadata(toolCall, ctx)
     return {
       action: 'ask',
       risk: meta.action === 'ask' ? meta.risk : 'risky',
       reason: t('antigravity.auto.reason.userRule'),
-      sessionGrant: meta.action === 'ask' ? meta.sessionGrant : null,
+      sessionGrant: null,
     }
+  }
+
+  // 3. 命中用户在当前会话主动授予的「本会话总是允许」规则。
+  if (ctx.sessionGrants && matchesSessionGrant(toolCall, ctx)) {
+    return { action: 'allow', source: 'session_grant' }
+  }
+
+  // 4. 非 Auto 模式：不替用户自动批准，但计算风险等级与可用的「本会话总是允许」选项。
+  if (!ctx.autoMode) {
+    return evaluateAskMetadata(toolCall, ctx)
   }
 
   if (name === null) {

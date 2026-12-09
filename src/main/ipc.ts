@@ -1,3 +1,5 @@
+import type { CredentialInput } from '@shared/approval-provider'
+import type { ApprovalSecrets } from './approval-secrets'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import {
@@ -175,6 +177,7 @@ export interface IpcDeps {
   mediaGrants: MediaGrants
   sharing: Sharing
   marketKeys: MarketKeys
+  approvalSecrets: ApprovalSecrets
   sshVault: SshVault
   sshAudit: SshAuditLog
   remoteHost: RemoteHost
@@ -701,6 +704,7 @@ export function registerIpcHandlers({
   mediaGrants,
   sharing,
   marketKeys,
+  approvalSecrets,
   sshVault,
   sshAudit,
   remoteHost,
@@ -1076,6 +1080,14 @@ export function registerIpcHandlers({
       throw new TypeError('The environment value must be text or null')
     }
     return marketKeys.setAgentEnv(agentId, variable, value)
+  })
+  handle('approval-secrets:list', 0, () => approvalSecrets.list())
+  handle('approval-secrets:upsert', 1, (_, input) =>
+    approvalSecrets.upsert(input as CredentialInput),
+  )
+  handle('approval-secrets:delete', 1, (_, id) => {
+    if (typeof id !== 'string') throw TypeError('Invalid credential id')
+    return approvalSecrets.delete(id)
   })
   handle('ssh-vault:get', 0, () => sshVault.snapshot())
   handle('ssh-vault:set-enabled', 1, (_, enabled) => {

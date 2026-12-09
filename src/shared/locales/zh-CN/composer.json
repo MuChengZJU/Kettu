@@ -459,7 +459,11 @@
     "thisComputer": "本机",
     "thisComputer_mac": "这台 Mac",
     "unknownHost": "另一台电脑",
-    "noProject": "不属于项目"
+    "noProject": "不属于项目",
+    "unupgradedNode": "该节点未升级（未受管）",
+    "unupgradedNodeHint": "该远端节点尚未升级统一审批底座，按旧版原生逻辑运行，红线拦截未覆盖。",
+    "fullModeTag": "当前处于 Full 模式",
+    "fullModeHint": "当前会话处于 Full access 模式，部分操作可能绕过常规审批。"
   },
   "comments": {
     "label": "和消息一起发出的评论",

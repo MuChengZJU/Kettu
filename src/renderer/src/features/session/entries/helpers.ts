@@ -127,12 +127,14 @@ export function respondToPermission(
   requestId: string,
   optionId: string,
   note?: string,
+  batch?: boolean,
 ) {
   return host('permissions.respond', {
     sessionId,
     requestId,
     optionId,
     ...(note ? { note } : {}),
+    ...(batch ? { batch } : {}),
   })
 }
 

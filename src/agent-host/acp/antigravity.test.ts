@@ -854,6 +854,7 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
       done?: Record<string, unknown>
     }[],
     options: {
+      managed?: boolean
       autoAllow?: string[]
       autoModeAllow?: string[]
       mode?: 'default' | 'auto'
@@ -912,11 +913,44 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
         effects: [],
       })
     }
-    connection.register(sessionId, target)
+    const requests: PermissionRequest[] = []
+    connection.register(
+      sessionId,
+      options.managed
+        ? {
+            ...target,
+            isApprovalManaged: () => true,
+            requestPermission: (request, signal) => {
+              requests.push(request)
+              return target.requestPermission(request, signal)
+            },
+          }
+        : target,
+    )
     await connection.prompt(sessionId, [{ type: 'text', text: 'go' }])
     connection.close()
-    return { answers, asked, entries: entries() }
+    return { answers, asked, requests, entries: entries() }
   }
+
+  it('preserves the exact MCP origin and whitelist match for managed approvals', async () => {
+    const { requests } = await runLazy(
+      [
+        { call: lazyCall('builtin', { ServerName: 'kettu', ToolName: 'set_plan', Arguments: {} }) },
+        {
+          call: lazyCall('external', { ServerName: 'kettu_set', ToolName: 'plan', Arguments: {} }),
+        },
+      ],
+      { managed: true, extraServers: [{ name: 'kettu_set' }] },
+    )
+    expect(requests.map((r) => r.facts?.mcp)).toMatchObject([
+      { canonicalServer: 'kettu', tool: 'set_plan' },
+      { canonicalServer: 'kettu_set', tool: 'plan' },
+    ])
+    expect(requests.map((r) => r.autoAllowedTools?.has('mcp_kettu_set_plan') ?? false)).toEqual([
+      true,
+      false,
+    ])
+  })
 
   it('解包单层 call_mcp_tool（含 PascalCase/camelCase、rawOutput 提升与省略 rawInput 续帧）并还原 suggest_workflow 卡片标题与结构化数据', async () => {
     const suggestWithContent = lazyCall('c-suggest-1', {

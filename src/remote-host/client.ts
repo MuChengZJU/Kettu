@@ -1505,7 +1505,7 @@ class HostLink {
     }
     this.failures = 0
     this.client.clearHealedRelays(this.id)
-    this.set(this.online(session.via, welcome.terminal, welcome.features))
+    this.set(this.online(session.via, welcome.terminal, welcome.features, welcome.approval))
     // The host read main's requests up to the one it names; the rest go again.
     this.requests.attach(session.wire(), resumed ? welcome.resumed!.request : 0)
     if (!resumed) void this.openPort(session, ++this.sessions)
@@ -1856,10 +1856,16 @@ class HostLink {
   }
 
   /** Online through `via`, naming the relay's region when the signed list names it. */
-  private online(via: Via, terminal: boolean, features?: readonly string[]): HostConnection {
+  private online(
+    via: Via,
+    terminal: boolean,
+    features?: readonly string[],
+    approval?: Welcome['approval'],
+  ): HostConnection {
     const allowed = {
       ...(terminal ? { terminal: true as const } : {}),
       ...(features && features.length > 0 ? { features: [...features] } : {}),
+      ...(approval ? { approval } : {}),
     }
     if (!('relay' in via)) return { state: 'online', address: via.address, ...allowed }
     const own = via.own !== undefined ? via.own : this.client.ownRelayUrl(via.relay)

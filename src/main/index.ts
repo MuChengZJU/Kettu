@@ -1,4 +1,5 @@
 import { mkdir, statfs } from 'node:fs/promises'
+import { ApprovalSecrets } from './approval-secrets'
 import { homedir, hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -120,6 +121,7 @@ import { configurePageRecovery } from './page-recovery'
 import { RELEASE_NOTES_CACHE_FILE } from './release-notes-cache'
 import { Reports } from './report'
 import { MediaGrants, mediaScheme, serveMedia } from './media'
+import { normalizeApprovalSettings } from '@shared/approval'
 import { createLogger } from './log'
 import { installMenu, syncAlwaysOnTopMenu } from './menu'
 import { isOpenedAtLogin, startMode, syncLoginItem } from './login-item'
@@ -309,6 +311,7 @@ async function start(): Promise<void> {
     () => !!computerHold?.window,
   )
   const [settings, windowState, appState, themeFolder, themeSources, pluginThemes] = await loading
+  settings.watchPolicy(join(userDataPath, 'settings.json'))
   syncLoginItem(settings.get().general.openAtLogin)
   const start = startMode(
     process.platform,
@@ -708,6 +711,9 @@ async function start(): Promise<void> {
     changed: (contents) => hostRef.current?.pushMarketKeys(contents),
     log: createLogger('market-keys'),
   })
+  const approvalSecrets = await ApprovalSecrets.load(userDataPath, identityCipher, (secrets) =>
+    hostRef.current?.pushApprovalSecrets(secrets),
+  )
   const sshSecrets = await SshSecretsStore.load({
     file: sshSecretsFile(userDataPath),
     cipher: identityCipher,
@@ -897,6 +903,7 @@ async function start(): Promise<void> {
     colorMode,
     marketKeys: () => marketKeys.contentsForHost(),
     sshVault: () => sshVault.snapshot(),
+    approvalSecrets: () => approvalSecrets.push(),
     sshSecrets: () => sshSecrets.pushPayload(),
     onSshAudit: (record) => void sshAudit.append(record),
     onBattery: () => (process.platform === 'win32' ? powerMonitor.isOnBatteryPower() : null),
@@ -1592,6 +1599,15 @@ async function start(): Promise<void> {
     onPluginRemoteMessage: (msg) => {
       agentHost.deliverPluginRemoteMessage(msg.pluginId, msg.fromHostId, msg.channel, msg.payload)
     },
+    approval: () => {
+      const a = normalizeApprovalSettings(settings.get().approval)
+      return {
+        version: 1,
+        enabled: a.enabled,
+        policyVersion: 1,
+        managedHarnesses: [...a.managedHarnesses],
+      }
+    },
     openPort: (device) => agentHost.connectDevice(device),
     openTerminalPort: (device) => terminalHost.connectDevice(device),
     openDevicePort: (device) => deviceHost.connectDevice(device),
@@ -1907,6 +1923,7 @@ async function start(): Promise<void> {
     },
     clearUpdateResume: () => clearUpdateResume(userDataPath),
     shutDown: async () => {
+      settings.stopWatchingPolicy()
       notificationSoundPlayer.dispose()
       browserTabsReporter.dispose()
       clockJump?.stop()
@@ -2069,6 +2086,7 @@ async function start(): Promise<void> {
     },
     themes,
     marketKeys,
+    approvalSecrets,
     sshVault,
     sshAudit,
     thumbnail: (id, version, layout) => artifacts.thumbnail(ownArtifact(id), version, layout),
@@ -2141,6 +2159,9 @@ async function start(): Promise<void> {
     // `general.thinkingTranslationModel`, which `reachesHost` cannot single out.
     if (reachesHost(changed) || localeChanged || changed.has('general')) {
       agentHost.pushSettings(hostSettings(next, systemLocale))
+    }
+    if (changed.has('approval')) {
+      remoteHost.approvalChanged()
     }
     if (changed.has('marketplace')) marketKeys.prune()
     if (changed.has('remote')) {
@@ -2239,6 +2260,7 @@ async function start(): Promise<void> {
     mediaGrants,
     sharing,
     marketKeys,
+    approvalSecrets,
     sshVault,
     sshAudit,
     remoteHost,

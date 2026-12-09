@@ -34,6 +34,11 @@ import {
   type TokenTotals,
 } from '@shared/thread'
 import {
+  buildApprovalFacts,
+  extractToolInputSignals,
+  type ApprovalEffectKind,
+} from '../../approval/facts'
+import {
   AgentRequestError,
   optionAnswer,
   SideQuestionUnsupported,
@@ -390,6 +395,91 @@ export class AcpV2Connection implements AgentConnection {
           terminals: this.terminals,
           echoedUserMessages: run.echoedUserMessages,
         })
+        const approvalManaged = target.isApprovalManaged?.() === true
+        const includeFacts = approvalManaged || target.isApprovalEnabled?.()
+        const approvalFacts = includeFacts
+          ? await (async () => {
+              const meta = target.approvalMeta?.()
+              const agentId = meta?.agentId ?? this.hooks.agentId ?? 'antigravity'
+              const harness = harnessOf(agentId)
+              const subject = ctx.params.subject
+              if (subject && RequestPermissionSubject.isCommand(subject)) {
+                return buildApprovalFacts({
+                  harness,
+                  agentId,
+                  sessionId: ctx.params.sessionId,
+                  rootSessionId: meta?.rootSessionId ?? ctx.params.sessionId,
+                  origin: meta?.origin ?? 'user',
+                  toolCallId: mapped.toolCallId,
+                  rawToolName: ctx.params.title || 'command',
+                  effectKind: 'execute',
+                  cwd: subject.cwd ?? meta?.cwd ?? null,
+                  platform: process.platform as Platform,
+                  commands: [subject.command],
+                })
+              }
+              if (subject && RequestPermissionSubject.isToolCall(subject)) {
+                const tc = subject.toolCall
+                const rawToolName = tc.title || 'tool'
+                const effectKind: ApprovalEffectKind = rawToolName.startsWith('mcp_')
+                  ? 'mcp'
+                  : tc.kind === 'read'
+                    ? 'read'
+                    : tc.kind === 'search'
+                      ? 'search'
+                      : tc.kind === 'edit'
+                        ? 'write'
+                        : tc.kind === 'delete'
+                          ? 'delete'
+                          : tc.kind === 'execute'
+                            ? 'execute'
+                            : tc.kind === 'fetch'
+                              ? 'fetch'
+                              : 'other'
+                const rawInput =
+                  typeof tc.rawInput === 'object' &&
+                  tc.rawInput !== null &&
+                  !Array.isArray(tc.rawInput)
+                    ? (tc.rawInput as Record<string, unknown>)
+                    : null
+                const locs = Array.isArray(tc.locations)
+                  ? tc.locations
+                      .map((l) => (typeof l?.path === 'string' ? l.path : ''))
+                      .filter(Boolean)
+                  : []
+                const signals = extractToolInputSignals(rawToolName, effectKind, rawInput, locs)
+                if (!approvalManaged && (effectKind !== 'execute' || !signals.commands.length))
+                  return undefined
+                return buildApprovalFacts({
+                  harness,
+                  agentId,
+                  sessionId: ctx.params.sessionId,
+                  rootSessionId: meta?.rootSessionId ?? ctx.params.sessionId,
+                  origin: meta?.origin ?? 'user',
+                  toolCallId: mapped.toolCallId,
+                  rawToolName,
+                  effectKind,
+                  cwd: meta?.cwd ?? null,
+                  platform: process.platform as Platform,
+                  rawArgs: rawInput,
+                  ...signals,
+                })
+              }
+              return buildApprovalFacts({
+                harness,
+                agentId,
+                sessionId: ctx.params.sessionId,
+                rootSessionId: meta?.rootSessionId ?? ctx.params.sessionId,
+                origin: meta?.origin ?? 'user',
+                toolCallId: mapped.toolCallId,
+                rawToolName: ctx.params.title || 'unknown',
+                effectKind: 'other',
+                cwd: meta?.cwd ?? null,
+                platform: process.platform as Platform,
+                completeness: 'partial',
+              })
+            })()
+          : undefined
         let answer: PermissionAnswer
         try {
           answer = await target.requestPermission(
@@ -399,6 +489,7 @@ export class AcpV2Connection implements AgentConnection {
               output: mapped.output,
               options: mapped.options,
               ...(mapped.reason ? { reason: mapped.reason } : {}),
+              ...(approvalFacts ? { facts: approvalFacts } : {}),
             },
             ctx.signal,
           )

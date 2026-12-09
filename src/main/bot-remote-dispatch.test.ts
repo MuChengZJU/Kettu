@@ -11,7 +11,11 @@ import {
 } from '@shared/bots'
 import { PortRequestError } from '@shared/port-rpc'
 import type { HostStatus } from '@shared/remote/hosts'
-import { LOAD_FEATURE, SESSION_SCOPE_FEATURE } from '@shared/remote/protocol'
+import {
+  APPROVAL_ENGINE_FEATURE,
+  LOAD_FEATURE,
+  SESSION_SCOPE_FEATURE,
+} from '@shared/remote/protocol'
 import {
   botRemoteErrorAnswer,
   botRemoteSessionUpdateEvent,
@@ -20,6 +24,9 @@ import {
   dispatchRemoteBotSession,
   handleBotRemoteCall,
   listRemoteBotTargets,
+  remoteHostHasManagedApproval,
+  remoteHostSupportsApprovalEngine,
+  respondRemoteBotPermission,
   stopRemoteBotSession,
   type BotDispatchRemoteCall,
 } from './bot-remote-dispatch'
@@ -747,6 +754,7 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
           return {
             entries: [
               { kind: 'agent', markdown: 'First reply' },
+              { kind: 'user', content: [{ type: 'text', text: 'Follow-up' }] },
               { kind: 'agent', markdown: '   ' },
               { kind: 'agent', markdown: 'Latest reply' },
             ],
@@ -991,5 +999,113 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
       interrupted: { reason: 'restart', at: 4500 },
       deliveryAt: 6000,
     })
+  })
+})
+
+describe('respondRemoteBotPermission mixed-version compatibility', () => {
+  it('sends legacy payload without actor/answeredByDevice to unupgraded remote hosts', async () => {
+    const legacyHost = makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE])
+    expect(remoteHostSupportsApprovalEngine(legacyHost)).toBe(false)
+
+    const calls: { method: string; payload: unknown }[] = []
+    const res = await respondRemoteBotPermission({
+      call: {
+        kind: 'respond_permission',
+        hostId: legacyHost.id,
+        sessionId: 'ws-1',
+        requestId: 'req-1',
+        answer: { optionId: 'allow-once' },
+        actor: 'user',
+        device: { id: 'dev-1', name: 'MacBook' },
+      },
+      host: legacyHost,
+      callHost: async (_hostId, method, payload) => {
+        calls.push({ method, payload })
+        return { permissionResult: { optionId: 'allow-once', kind: 'allow_once' } }
+      },
+    })
+
+    expect(res.ok).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.method).toBe('sessions.toolRespondPermission')
+    expect(calls[0]!.payload).toEqual({
+      sessionId: 'ws-1',
+      requestId: 'req-1',
+      optionId: 'allow-once',
+    })
+  })
+
+  it('includes actor and answeredByDevice for hosts advertising APPROVAL_ENGINE_FEATURE', async () => {
+    const upgradedHost = makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE, APPROVAL_ENGINE_FEATURE])
+    expect(remoteHostSupportsApprovalEngine(upgradedHost)).toBe(true)
+
+    const calls: { method: string; payload: unknown }[] = []
+    const res = await respondRemoteBotPermission({
+      call: {
+        kind: 'respond_permission',
+        hostId: upgradedHost.id,
+        sessionId: 'ws-1',
+        requestId: 'req-1',
+        answer: { optionId: 'allow-once' },
+        actor: 'user',
+        device: { id: 'dev-1', name: 'MacBook' },
+      },
+      host: upgradedHost,
+      callHost: async (_hostId, method, payload) => {
+        calls.push({ method, payload })
+        return { permissionResult: { optionId: 'allow-once', kind: 'allow_once' } }
+      },
+    })
+
+    expect(res.ok).toBe(true)
+    expect(calls[0]!.payload).toEqual({
+      sessionId: 'ws-1',
+      requestId: 'req-1',
+      optionId: 'allow-once',
+      actor: 'user',
+      answeredByDevice: { id: 'dev-1', name: 'MacBook' },
+    })
+  })
+
+  it('distinguishes protocol support from live managed approval status (P1-3)', () => {
+    const featureOnly = makeHost([LOAD_FEATURE, APPROVAL_ENGINE_FEATURE])
+    expect(remoteHostSupportsApprovalEngine(featureOnly)).toBe(true)
+    expect(remoteHostHasManagedApproval(featureOnly)).toBe(false)
+
+    const disabledHost: HostStatus = {
+      ...featureOnly,
+      connection: {
+        ...featureOnly.connection,
+        state: 'online',
+        address: { host: '10.0.0.2', port: 9123 },
+        features: [LOAD_FEATURE, APPROVAL_ENGINE_FEATURE],
+        approval: {
+          version: 1,
+          enabled: false,
+          policyVersion: 2,
+          managedHarnesses: ['pi', 'antigravity'],
+        },
+      },
+    }
+    expect(remoteHostHasManagedApproval(disabledHost)).toBe(false)
+
+    const partialHost: HostStatus = {
+      ...disabledHost,
+      connection: {
+        ...disabledHost.connection,
+        state: 'online',
+        address: { host: '10.0.0.2', port: 9123 },
+        features: [LOAD_FEATURE, APPROVAL_ENGINE_FEATURE],
+        approval: {
+          version: 1,
+          enabled: true,
+          policyVersion: 3,
+          managedHarnesses: ['pi'],
+        },
+      },
+    }
+    expect(remoteHostHasManagedApproval(partialHost)).toBe(true)
+    expect(remoteHostHasManagedApproval(partialHost, 'pi')).toBe(true)
+    expect(remoteHostHasManagedApproval(partialHost, 'antigravity')).toBe(false)
   })
 })

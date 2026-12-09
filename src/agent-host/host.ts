@@ -1,3 +1,5 @@
+import { DecisionCoordinator } from './approval/decision-coordinator'
+import type { ApprovalSecretsPush } from '@shared/approval-provider'
 import { randomUUID as mcpId } from 'node:crypto'
 import { githubReferenceOf } from '@shared/git'
 import type {
@@ -223,6 +225,9 @@ import {
 } from './light-model'
 import { reportDraftPrompt, writeReportDraft } from './report-draft'
 import { runThoughtTranslationWithFallback } from './thought-translation'
+import { normalizeApprovalSettings, type PersistentApprovalGrant } from '@shared/approval'
+import { ApprovalAuditLog } from './approval/audit'
+import { ApprovalEngine } from './approval/engine'
 import { Diagnostics } from './diagnostics'
 import { isDiskFullError } from './disk-full'
 import { HostError, invalidParams, notFound } from './errors'
@@ -987,6 +992,7 @@ export class AgentHost {
     credentials: [],
     plainTextSecrets: false,
   }
+  private approvalSecrets: ApprovalSecretsPush = { version: 0, byId: {} }
   private sshSecrets: SshSecretsPush = { byId: {}, plainText: false }
   /** What was put off or refused, to publish later. */
   private readonly publishDrafts: PublishDrafts
@@ -1187,6 +1193,9 @@ export class AgentHost {
   private stopping: Promise<void> | null = null
   private readonly stopStorageWatch: () => void
   private readonly catalog: readonly AgentDefinition[]
+  private readonly approvalAudit: ApprovalAuditLog
+  private readonly approvalEngine: ApprovalEngine
+  private persistApprovalQueue: Promise<void> = Promise.resolve()
 
   private constructor(private readonly options: HostOptions) {
     const { platform } = options
@@ -1194,6 +1203,15 @@ export class AgentHost {
     setLocale(options.settings.locale)
     this.diagnostics = new Diagnostics({ mirrorTraffic: options.mirrorTraffic ?? false })
     const log = this.diagnostics.log.bind(this.diagnostics)
+    this.approvalAudit = new ApprovalAuditLog({
+      dirPath: path.join(options.userDataPath, 'approval-audit'),
+      onError: (err) => log('warn', `Approval audit log write failed: ${String(err)}`),
+    })
+    this.approvalEngine = new ApprovalEngine({
+      settings: normalizeApprovalSettings(options.settings.approval),
+      audit: this.approvalAudit,
+      coordinator: new DecisionCoordinator(() => this.approvalSecrets),
+    })
     this.env = new EnvironmentService({
       platform,
       nodeRuntime: options.nodeRuntime,
@@ -2527,6 +2545,13 @@ export class AgentHost {
     this.sessions = new SessionManager({
       platform,
       appVersion: options.appVersion,
+      userDataPath: options.userDataPath,
+      approvalHostId: createHash('sha256')
+        .update(JSON.stringify([os.hostname(), options.userDataPath]))
+        .digest('hex'),
+      approvalEngine: this.approvalEngine,
+      approvalAudit: this.approvalAudit,
+      persistApprovalGrant: (grant) => this.persistApprovalGrant(grant),
       agents: this.agents,
       agentProviders: this.agentProviders,
       projects: this.projects,
@@ -2994,8 +3019,8 @@ export class AgentHost {
             log('warn', `Failed to settle Bot work permission ${requestId}: ${String(error)}`)
           })
       },
-      botWorkRequestAnswered: (mainSessionId, requestId, answer, device) =>
-        this.bots.answerEscalatedWorkRequest(mainSessionId, requestId, answer, device),
+      botWorkRequestAnswered: (mainSessionId, requestId, answer, device, actor) =>
+        this.bots.answerEscalatedWorkRequest(mainSessionId, requestId, answer, device, actor),
       showingPorts: (sessionId) => this.bots?.showingPortsForMainSession(sessionId) ?? [],
       onUserPrompt: (sessionId) => this.bots?.onMainUserMessage(sessionId),
       task: taskHooks,
@@ -3285,8 +3310,8 @@ export class AgentHost {
           this.sessions.addBotWorkRequestEntry(mainSessionId, entry),
         settleBotWorkRequestEntry: (mainSessionId, requestId, result) =>
           this.sessions.settleBotWorkRequestEntry(mainSessionId, requestId, result),
-        respondWorkPermission: (workSessionId, requestId, answer, device) =>
-          this.sessions.respondFromBot(workSessionId, requestId, answer, device),
+        respondWorkPermission: (workSessionId, requestId, answer, device, actor) =>
+          this.sessions.respondFromBot(workSessionId, requestId, answer, device, actor),
         pendingWorkPermissions: (workSessionId) =>
           this.sessions.pendingWorkPermissions(workSessionId),
         countBotWorkSessions: (botId) => this.sessions.countBotWorkSessions(botId),
@@ -4340,10 +4365,31 @@ export class AgentHost {
     return this.settings.hostName?.trim() || os.hostname()
   }
 
+  /**
+   * Atomically appends a user-approved MCP/command grant in the settings owner, waits for disk
+   * flush confirmation, and only then publishes the committed snapshot to RuleEngine.
+   */
+  private persistApprovalGrant(grant: PersistentApprovalGrant): Promise<void> {
+    const run = this.persistApprovalQueue.then(async () => {
+      const snap = await this.settingsCall({ kind: 'append_approval_grant', grant })
+      const committed = normalizeApprovalSettings(snap.file.approval)
+      this.approvalEngine.updateSettings(committed)
+      this.settings = { ...this.settings, approval: committed }
+    })
+    this.persistApprovalQueue = run.catch(() => {})
+    return run
+  }
+
   /** `host:settings`: binary overrides, the proxy and background fetch, applied live. */
   async updateSettings(next: HostSettings): Promise<void> {
     const previous = this.settings
     const previousHostName = this.localHostName()
+    if (
+      next.approval !== undefined &&
+      JSON.stringify(next.approval) !== JSON.stringify(previous.approval)
+    ) {
+      this.approvalEngine.updateSettings(next.approval)
+    }
     this.settings = next
     if (this.localHostName() !== previousHostName) {
       this.bots.hostNameChanged()
@@ -5443,6 +5489,13 @@ export class AgentHost {
   }
 
   /** Replaces Managed SSH secret material in memory (never written by agent-host or sent to clients). */
+  setApprovalSecrets(secrets: ApprovalSecretsPush): void {
+    if (secrets.version > this.approvalSecrets.version) {
+      this.approvalSecrets = secrets
+      this.approvalEngine.coordinator.reset()
+    }
+  }
+
   setSshSecrets(secrets: SshSecretsPush): void {
     this.sshSecrets = secrets
   }
@@ -7538,6 +7591,7 @@ export class AgentHost {
 
   /** Stops every agent with the documented sequence, flushes the state files, then reports. */
   shutdown(): Promise<void> {
+    this.approvalEngine.coordinator.reset()
     if (this.activityTimer) {
       clearTimeout(this.activityTimer)
       this.activityTimer = null
@@ -7730,6 +7784,11 @@ export class AgentHost {
     const { agents, sessions, projects, artifacts, routines, memory } = this
     return {
       'agents.list': () => agents.list(),
+      'approval.testProvider': ({ configId }) => this.approvalEngine.testProvider(configId),
+      'approval.listSessionGrants': () => this.approvalEngine.grants.list(),
+      'approval.revokeSessionGrant': ({ grantId }) => this.approvalEngine.grants.revoke(grantId),
+      'approval.revokeSessionGrants': ({ sessionId }) =>
+        this.approvalEngine.grants.revokeTree(sessionId),
       'agents.check': ({ agentId }) => agents.check(agentId),
       'agents.reloadEnvironment': async () => {
         const result = await agents.reloadEnvironment()
@@ -8389,7 +8448,7 @@ export class AgentHost {
       'sessions.toolMarkRead': ({ sessionId }) =>
         sessions.markReadFromTool(sessionId, { allowBotMain: false }),
       'sessions.toolRespondPermission': async (
-        { sessionId, requestId, optionId, note, answers, values },
+        { sessionId, requestId, optionId, note, answers, values, actor, answeredByDevice },
         { device },
       ) => ({
         permissionResult: await sessions.respondFromBot(
@@ -8400,7 +8459,8 @@ export class AgentHost {
             : values
               ? { values }
               : { optionId: optionId!, ...(note === undefined ? {} : { note }) },
-          fromDevice(device),
+          answeredByDevice ?? fromDevice(device),
+          actor ?? 'bot',
         ),
       }),
       'sessions.copyBotWork': async ({ sessionId }) => ({
@@ -8802,7 +8862,7 @@ export class AgentHost {
         this.options.send({ type: 'host:media-revoke', sessionId: null })
       },
       'permissions.respond': async (
-        { sessionId, requestId, optionId, note, answers, values },
+        { sessionId, requestId, optionId, note, answers, values, batch },
         { device },
       ) => {
         const answer = answers
@@ -8812,7 +8872,7 @@ export class AgentHost {
             : { optionId: optionId!, ...(note === undefined ? {} : { note }) }
         const from = fromDevice(device)
         // 允许在 bot_work 工作会话内就地审批，由 BotManager 统一走幂等锁、并发槽位与主对话双向消卡链路。
-        if (sessions.isBotWork(sessionId)) {
+        if (!batch && sessions.isBotWork(sessionId)) {
           const handled = await this.bots.answerWorkPermissionFromUser(
             sessionId,
             requestId,
@@ -8821,7 +8881,14 @@ export class AgentHost {
           )
           if (handled) return
         }
-        return sessions.respond(sessionId, requestId, answer, from)
+        return sessions.respond(
+          sessionId,
+          requestId,
+          answer,
+          from,
+          undefined,
+          batch ? 'batch_session_gate' : 'user',
+        )
       },
       'git.status': async ({ projectPath, watcher }, { portId }) => {
         const git = this.requireGit()

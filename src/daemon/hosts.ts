@@ -1,3 +1,4 @@
+import type { ApprovalSecretsPush } from '@shared/approval-provider'
 import type { McpInstallEntry } from '@shared/mcp-discovery'
 // The daemon's side of the hosts, as main's AgentHost, TerminalHost and RemoteHost are the app's:
 // their init, what they ask of main, and what is left after a crash. The daemon has no windows,
@@ -175,6 +176,7 @@ export interface HostsOptions {
   /** Managed SSH servers topology snapshot pushed to agent-host at start and on change. */
   sshVault?(): SshVaultSnapshot
   /** Managed SSH secrets pushed strictly into agent-host memory at start and on change. */
+  approvalSecrets?(): ApprovalSecretsPush
   sshSecrets?(): SshSecretsPush
   /** Appends an SSH audit record emitted by agent-host to the host-local audit log. */
   onSshAudit?(record: SshAuditRecord): void
@@ -187,7 +189,7 @@ export interface HostsOptions {
   /** Makes a Marketplace API call of the agent host's with the account's access token. */
   marketCall?(call: MarketCall): Promise<MarketCallAnswer>
   /** An agent's settings tool reads or changes the daemon's settings. */
-  settingsCall?(call: unknown): SettingsCallAnswer
+  settingsCall?(call: unknown): SettingsCallAnswer | Promise<SettingsCallAnswer>
   /** Keeps a plugin's secret in the key store, or clears it; null once the store holds it. */
   installMcp?(entries: McpInstallEntry[]): Promise<string | null>
   /** Makes the key store's backup key if it has none: null once it is there, else why not. */
@@ -363,6 +365,9 @@ export class Hosts {
         { type: 'host:market-keys', ...options.marketKeys() },
         ...(options.sshVault
           ? [{ type: 'host:ssh-vault' as const, vault: options.sshVault() }]
+          : []),
+        ...(options.approvalSecrets
+          ? [{ type: 'host:approval-secrets' as const, secrets: options.approvalSecrets() }]
           : []),
         ...(options.sshSecrets
           ? [{ type: 'host:ssh-secrets' as const, secrets: options.sshSecrets() }]
@@ -1030,6 +1035,10 @@ export class Hosts {
   }
 
   /** Pushes updated Managed SSH secrets directly into agent-host memory. */
+  pushApprovalSecrets(secrets: ApprovalSecretsPush): void {
+    this.agent.post({ type: 'host:approval-secrets', secrets })
+  }
+
   sshSecretsChanged(secrets: SshSecretsPush): void {
     this.agent.post({ type: 'host:ssh-secrets', secrets })
   }
@@ -1889,12 +1898,17 @@ export class Hosts {
         break
       case 'host:settings-call':
         if (Number.isSafeInteger(message.callId)) {
+          const { callId } = message
           const run = this.options.settingsCall
-          this.agent.post({
-            type: 'settings-result',
-            callId: message.callId,
-            answer: run ? run(message.call) : { error: 'The daemon keeps no settings for agents.' },
-          })
+          void (
+            run
+              ? Promise.resolve(run(message.call))
+              : Promise.resolve<SettingsCallAnswer>({
+                  error: 'The daemon keeps no settings for agents.',
+                })
+          )
+            .catch((error): SettingsCallAnswer => ({ error: (error as Error).message }))
+            .then((answer) => this.agent.post({ type: 'settings-result', callId, answer }))
         }
         break
       case 'host:resolve-proxy': {

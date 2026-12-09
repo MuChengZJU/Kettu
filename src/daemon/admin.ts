@@ -73,6 +73,7 @@ export interface DaemonAdminOptions {
   /** 查询当前守护进程上受重启影响的活跃会话、内置终端与 cgroup 后台进程。 */
   runningWork?: HostAdminDeps['runningWork']
   marketKeys: HostAdminDeps['marketKeys']
+  approvalSecrets?: HostAdminDeps['approvalSecrets']
   sshVault?: HostAdminDeps['sshVault']
   sshAudit?: HostAdminDeps['sshAudit']
   /** Checks the owner's own relay and switches to it once it passed. */
@@ -110,6 +111,7 @@ export async function startDaemonAdmin({
   updates = null,
   runningWork,
   marketKeys,
+  approvalSecrets,
   sshVault = null,
   sshAudit = null,
   useOwnRelay,
@@ -218,6 +220,7 @@ export async function startDaemonAdmin({
     diagnostics: diagnostics ?? null,
     themes,
     marketKeys,
+    approvalSecrets,
     sshVault,
     sshAudit,
     thumbnail: null,

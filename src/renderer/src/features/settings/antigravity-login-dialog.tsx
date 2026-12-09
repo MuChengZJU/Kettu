@@ -143,7 +143,7 @@ function AntigravityLoginDialogBody({
     }, 0)
     return () => {
       clearTimeout(timer)
-      startSeqRef.current++
+      startSeqRef.current += 1
       if (started) cancelActive()
     }
   }, [unsupported, runStart, cancelActive])

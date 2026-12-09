@@ -9516,6 +9516,7 @@ describe('Bot 半失效任务自愈、中断恢复、原会话丢失与重试状
     expect(result).toEqual({ optionId: 'allow-once', kind: 'allow_once' })
     expect(remoteCalls).toContainEqual({
       kind: 'respond_permission',
+      actor: 'user',
       hostId: 'host-mac',
       sessionId: 'work-remote-perm',
       requestId: 'perm-remote-1',

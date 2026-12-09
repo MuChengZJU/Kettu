@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   hostSettingsPart,
   readOnlyHostKeys,
@@ -23,6 +23,7 @@ import {
   TOKEN_UNITS,
 } from '@shared/settings'
 import { CATALOG } from '@shared/settings-catalog'
+import { answerSettingsCall } from './settings-call'
 import { SettingsStore } from './settings'
 import {
   changedSections,
@@ -52,6 +53,70 @@ afterEach(async () => {
 const save = (value: unknown): Promise<void> =>
   writeFile(join(dir, 'settings.json'), typeof value === 'string' ? value : JSON.stringify(value))
 
+describe('approval policy reload', () => {
+  it('appends grants without rewriting the host-owned shadow start time', async () => {
+    const store = await SettingsStore.load(dir)
+    try {
+      store.update({ approval: { smart: { tier1: { enabled: true } } } })
+      const start = store.get().approval.shadowStartedAt
+      expect(start).toBeGreaterThan(0)
+      const answer = await answerSettingsCall(
+        {
+          kind: 'append_approval_grant',
+          grant: { kind: 'command_prefix', prefix: 'git push', label: 'git push' },
+        },
+        { settings: store, desktop: true, facts: () => ({}) },
+      )
+      expect(answer).toHaveProperty('result')
+      expect(store.get().approval.shadowStartedAt).toBe(start)
+      expect(store.get().approval.allowedCommandPrefixes).toContain('git push')
+    } finally {
+      store.stopWatchingPolicy()
+    }
+  })
+
+  it('requires a full day of shadow observation and an explicit switch to active mode', async () => {
+    const store = await SettingsStore.load(dir)
+    const active = { approval: { smart: { shadowMode: false } } }
+    store.update({ approval: { smart: { tier1: { enabled: true } } } })
+    const start = store.get().approval.shadowStartedAt!
+    try {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(start + 86400000 - 1)
+      expect(() => store.update(active)).toThrow(/24 hours/)
+      vi.setSystemTime(start + 86400000)
+      expect(store.get().approval.smart.shadowMode).toBe(true)
+      expect(store.update(active).approval.smart.shadowMode).toBe(false)
+    } finally {
+      vi.useRealTimers()
+      await store.flush()
+    }
+  })
+
+  it('applies an external change, retains the snapshot on invalid replacement, and merges later edits', async () => {
+    const store = await SettingsStore.load(dir)
+    store.watchPolicy(join(dir, 'settings.json'))
+    try {
+      await save({ version: 1, approval: { rules: { deny: ['Command(git push)'] } } })
+      await vi.waitFor(() => expect(store.get().approval.rules.deny).toEqual(['Command(git push)']))
+      const before = store.get()
+      await save({ version: 1, approval: { rules: { allow: ['Bash(*)'] } } })
+      await expect(store.reloadPolicy()).rejects.toThrow()
+      expect(store.get()).toBe(before)
+      store.update({ approval: { rules: { ask: ['Write(src/*)'] } } })
+      await store.flush()
+      await store.reloadPolicy()
+      expect(store.get().approval.rules).toEqual({
+        allow: [],
+        ask: ['Write(src/*)'],
+        deny: ['Command(git push)'],
+      })
+    } finally {
+      store.stopWatchingPolicy()
+    }
+  })
+})
+
 describe('the first start record on load', () => {
   it('leaves a host without a settings file to run its first start', async () => {
     const store = await SettingsStore.load(dir)
@@ -68,6 +133,7 @@ describe('the first start record on load', () => {
     await save('{ not json')
     const store = await SettingsStore.load(dir)
     expect(store.get().initialSetup.done).toBe(true)
+    expect(store.get().approval.forceManualAll).toBe(true)
   })
 
   it('keeps a record that says the first start has not run', async () => {

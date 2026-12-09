@@ -14,7 +14,13 @@ import type { AgentAccount, ContextBreakdown, PlanLimit } from '@shared/agent-ho
 import { canonicalClaudeModel } from '@shared/agents'
 import { carriedEffort } from '@shared/effort'
 import { instantOf } from '@shared/sign-in-end'
+import type { Platform } from '@shared/platform'
 import type { ConfigOption, PendingElicitation, TokenTotals, ToolEntry } from '@shared/thread'
+import {
+  buildApprovalFacts,
+  extractToolInputSignals,
+  type ApprovalEffectKind,
+} from '../approval/facts'
 import {
   AgentRequestError,
   optionAnswer,
@@ -2683,6 +2689,9 @@ export class ClaudeConnection implements AgentConnection {
       toolName !== 'AskUserQuestion' &&
       toolName !== 'ExitPlanMode'
     ) {
+      if (target.isApprovalEnabled?.() === true) {
+        return this.ask(session, target, targetId, toolName, input, permission, true)
+      }
       const options = permissionOptions(toolName, permission, session.modes)
       const output = session.mapper.permissionTool(
         target.context(),
@@ -2742,6 +2751,7 @@ export class ClaudeConnection implements AgentConnection {
     toolName: string,
     input: Record<string, unknown>,
     permission: ToolPermissionContext,
+    fullAccessCandidate = false,
   ): Promise<PermissionResult> {
     if (toolName === 'AskUserQuestion') return this.askQuestions(session, target, input, permission)
     const plan = toolName === 'ExitPlanMode'
@@ -2751,11 +2761,55 @@ export class ClaudeConnection implements AgentConnection {
       session.modes,
       plan ? this.buildMode(session, target) : undefined,
     )
+    const allowOnceId = options.find((o) => o.kind === 'allow_once')?.id ?? null
     const output = session.mapper.permissionTool(
       target.context(),
       { type: 'tool_use', id: permission.toolUseID, name: toolName, input },
       targetId,
     )
+    const approvalFacts = !plan
+      ? await (async () => {
+          const meta = target.approvalMeta?.()
+          const effectKind: ApprovalEffectKind = toolName.startsWith('mcp__')
+            ? 'mcp'
+            : toolName === 'Read' || toolName === 'NotebookRead'
+              ? 'read'
+              : toolName === 'Grep' ||
+                  toolName === 'Glob' ||
+                  toolName === 'LS' ||
+                  toolName === 'WebSearch'
+                ? 'search'
+                : toolName === 'Edit' ||
+                    toolName === 'MultiEdit' ||
+                    toolName === 'Write' ||
+                    toolName === 'NotebookEdit'
+                  ? 'write'
+                  : toolName === 'Bash' || toolName === 'PowerShell'
+                    ? 'execute'
+                    : toolName === 'WebFetch'
+                      ? 'fetch'
+                      : 'other'
+          const signals = extractToolInputSignals(toolName, effectKind, input)
+          const knownMcpServers = session.options.mcpServers?.map((s) => s.name)
+          return buildApprovalFacts({
+            harness: 'claude-code',
+            agentId: meta?.agentId ?? 'claude-code',
+            sessionId: targetId,
+            rootSessionId: meta?.rootSessionId ?? session.id,
+            origin: meta?.origin ?? 'user',
+            isSubagent: targetId !== session.id || meta?.origin === 'subagent',
+            toolCallId: permission.toolUseID,
+            rawToolName: toolName,
+            effectKind,
+            cwd: meta?.cwd ?? session.cwd ?? null,
+            platform: process.platform as Platform,
+            ...(toolName === 'PowerShell' ? { shell: 'powershell' as const } : {}),
+            rawArgs: input,
+            ...(knownMcpServers && knownMcpServers.length > 0 ? { knownMcpServers } : {}),
+            ...signals,
+          })
+        })()
+      : undefined
     let picked: { optionId: string; note?: string } | null
     try {
       const answer = optionAnswer(
@@ -2767,6 +2821,11 @@ export class ClaudeConnection implements AgentConnection {
             options,
             ...(plan ? { plan: typeof input.plan === 'string' ? input.plan : '' } : {}),
             ...(toolName === 'PowerShell' ? { shell: 'powershell' as const } : {}),
+            ...(approvalFacts ? { facts: approvalFacts } : {}),
+            ...(fullAccessCandidate && allowOnceId
+              ? { adapterCandidate: { source: 'full_access' as const, optionId: allowOnceId } }
+              : {}),
+            ...(permission.suppressAlwaysAllowRule === true ? { suppressAlwaysAllow: true } : {}),
           },
           permission.signal,
         ),

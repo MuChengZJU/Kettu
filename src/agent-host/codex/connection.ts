@@ -14,6 +14,8 @@ import {
   type ProgramRun,
 } from '../adapter-install'
 import type { LaunchSpec } from '../catalog'
+import { buildApprovalFacts, type ApprovalFacts } from '../approval/facts'
+import { commandSteps } from '../command-safety'
 import {
   AgentRequestError,
   optionAnswer,
@@ -2278,7 +2280,19 @@ export class CodexConnection implements AgentConnection {
       method === 'item/fileChange/requestApproval' ||
       method === 'item/permissions/requestApproval' ||
       isMcpToolApproval
-    if (isToolApproval && this.effectiveMode(threadId) === 'agent-full-access') {
+    const isFullAccess = isToolApproval && this.effectiveMode(threadId) === 'agent-full-access'
+    if (isToolApproval && !approval.request.facts) {
+      const facts = await this.buildCodexApprovalFacts(
+        method,
+        params,
+        approval.request.toolCallId,
+        approval.request.toolEntryId,
+        record,
+        target,
+      )
+      if (facts) approval.request.facts = facts
+    }
+    if (isFullAccess) {
       const autoOption =
         method === 'item/permissions/requestApproval'
           ? (approval.request.options.find((o) => o.id === 'allow_permissions_session') ??
@@ -2296,22 +2310,30 @@ export class CodexConnection implements AgentConnection {
                 (o) => o.kind === 'allow_once' || o.kind === 'allow_always',
               ))
       if (autoOption) {
-        // Respect PLUG-7: permission plugins may deny an approval before auto-allowing it.
-        if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-          const denied = await target.checkPermissionPlugin(approval.request, signal)
-          if (denied !== null) return approval.respond(optionAnswer(denied))
+        if (target.isApprovalEnabled?.() === true) {
+          // Under unified approval, always hand RuleEngine the narrowest one-time allow option so
+          // subsequent requests continue flowing through L3 redlines and PLUG-7 plugins.
+          const narrowOption =
+            approval.request.options.find((o) => o.kind === 'allow_once') ?? autoOption
+          approval.request.adapterCandidate = { source: 'full_access', optionId: narrowOption.id }
+        } else {
+          // Respect PLUG-7: permission plugins may deny an approval before auto-allowing it.
+          if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
+            const denied = await target.checkPermissionPlugin(approval.request, signal)
+            if (denied !== null) return approval.respond(optionAnswer(denied))
+          }
+          target.apply(approval.request.output)
+          if (method === 'item/permissions/requestApproval' || isMcpToolApproval) {
+            const settledOut: MapperOutput = { patches: [], effects: [] }
+            record.mapper.tool(target.context(), settledOut, approval.request.toolCallId, {
+              status: 'completed',
+              permission: null,
+              permissionResult: { optionId: autoOption.id, kind: autoOption.kind },
+            })
+            target.apply(settledOut)
+          }
+          return approval.respond({ optionId: autoOption.id })
         }
-        target.apply(approval.request.output)
-        if (method === 'item/permissions/requestApproval' || isMcpToolApproval) {
-          const settledOut: MapperOutput = { patches: [], effects: [] }
-          record.mapper.tool(target.context(), settledOut, approval.request.toolCallId, {
-            status: 'completed',
-            permission: null,
-            permissionResult: { optionId: autoOption.id, kind: autoOption.kind },
-          })
-          target.apply(settledOut)
-        }
-        return approval.respond({ optionId: autoOption.id })
       }
     }
     this.openApprovals.set(threadId, (this.openApprovals.get(threadId) ?? 0) + 1)
@@ -2338,6 +2360,192 @@ export class CodexConnection implements AgentConnection {
       return approval.answerForm(answer.values)
     }
     return approval.respond(optionAnswer(answer))
+  }
+
+  /** Builds immutable ApprovalFacts for Codex tool requests so RuleEngine can evaluate L1/L3 fallback. */
+  private async buildCodexApprovalFacts(
+    method: string,
+    params: unknown,
+    toolCallId: string,
+    toolEntryId: string,
+    record: ThreadRecord,
+    target: SessionTarget,
+  ): Promise<ApprovalFacts | null> {
+    const meta = target.approvalMeta?.()
+    const baseCwd = meta?.cwd ?? record.cwd ?? null
+    const base = {
+      harness: 'codex' as const,
+      agentId: meta?.agentId ?? ('codex' as const),
+      sessionId: record.id,
+      rootSessionId: meta?.rootSessionId ?? record.id,
+      origin: meta?.origin ?? ('user' as const),
+      isSubagent: meta?.origin === 'subagent',
+      toolCallId,
+      platform: process.platform as Platform,
+    }
+    if (method === 'item/commandExecution/requestApproval') {
+      const p = params as {
+        command?: string | null
+        cwd?: string | null
+        networkApprovalContext?: { host?: string } | null
+        additionalPermissions?: {
+          network?: { enabled?: boolean | null } | null
+          fileSystem?: {
+            read?: string[]
+            write?: string[]
+            entries?: readonly Record<string, unknown>[]
+          } | null
+        } | null
+      }
+      const rawCmd = typeof p.command === 'string' && p.command.trim() ? p.command.trim() : null
+      const unwrappedCmd = rawCmd ? unwrapCodexShellCommand(rawCmd) : null
+      const urls =
+        typeof p.networkApprovalContext?.host === 'string' && p.networkApprovalContext.host.trim()
+          ? [`https://${p.networkApprovalContext.host.trim()}`]
+          : []
+      const readPaths = Array.isArray(p.additionalPermissions?.fileSystem?.read)
+        ? p.additionalPermissions.fileSystem.read.filter((x): x is string => typeof x === 'string')
+        : []
+      const writePaths = Array.isArray(p.additionalPermissions?.fileSystem?.write)
+        ? p.additionalPermissions.fileSystem.write.filter((x): x is string => typeof x === 'string')
+        : []
+      const extraCapabilities: string[] = []
+      if (p.networkApprovalContext) {
+        extraCapabilities.push('network_approval')
+      }
+      if (p.additionalPermissions?.network?.enabled === true) {
+        extraCapabilities.push('network')
+      }
+      const fsEntries = p.additionalPermissions?.fileSystem?.entries
+      if (Array.isArray(fsEntries) && fsEntries.length > 0) {
+        extraCapabilities.push('extra_filesystem')
+        for (const entry of fsEntries) {
+          if (typeof entry?.path === 'string' && entry.path.trim()) {
+            writePaths.push(entry.path.trim())
+          }
+        }
+      }
+      return buildApprovalFacts({
+        ...base,
+        rawToolName: 'commandExecution',
+        effectKind: 'execute',
+        cwd: p.cwd ?? baseCwd,
+        ...(unwrappedCmd ? { commands: [unwrappedCmd] } : {}),
+        ...(readPaths.length > 0 ? { readPaths } : {}),
+        ...(writePaths.length > 0 ? { writePaths } : {}),
+        ...(urls.length > 0 ? { urls } : {}),
+        ...(extraCapabilities.length > 0 ? { extraCapabilities } : {}),
+      })
+    }
+    if (method === 'item/fileChange/requestApproval') {
+      const p = params as { itemId?: string; grantRoot?: string | null }
+      const rawChanges =
+        typeof p.itemId === 'string' ? record.mapper.fileChangesOf(p.itemId) : undefined
+      const writePaths: string[] = []
+      const deletePaths: string[] = []
+      const extraCapabilities: string[] = []
+      if (rawChanges && rawChanges.length > 0) {
+        for (const change of rawChanges) {
+          if (change.kind.type === 'delete') {
+            deletePaths.push(change.path)
+          } else if (change.kind.type === 'update' && change.kind.move_path) {
+            deletePaths.push(change.path)
+            writePaths.push(change.kind.move_path)
+          } else {
+            writePaths.push(change.path)
+          }
+        }
+      } else {
+        extraCapabilities.push('unverified_file_change')
+        const entry = target.context().thread.byId[toolEntryId]
+        if (entry?.kind === 'tool') {
+          for (const loc of entry.locations) {
+            if (loc.path) writePaths.push(loc.path)
+          }
+        }
+        if (writePaths.length === 0 && typeof p.grantRoot === 'string' && p.grantRoot.trim()) {
+          writePaths.push(p.grantRoot.trim())
+        }
+      }
+      return buildApprovalFacts({
+        ...base,
+        rawToolName: 'fileChange',
+        effectKind: deletePaths.length > 0 && writePaths.length === 0 ? 'delete' : 'write',
+        cwd: baseCwd,
+        writePaths,
+        deletePaths,
+        ...(extraCapabilities.length > 0 ? { extraCapabilities } : {}),
+      })
+    }
+    if (method === 'item/permissions/requestApproval') {
+      const p = params as {
+        cwd?: string
+        permissions?: {
+          network?: { enabled?: boolean | null } | null
+          fileSystem?: {
+            read?: string[]
+            write?: string[]
+            entries?: readonly Record<string, unknown>[]
+          } | null
+        } | null
+      }
+      const readPaths = Array.isArray(p.permissions?.fileSystem?.read)
+        ? p.permissions.fileSystem.read.filter((x): x is string => typeof x === 'string')
+        : []
+      const writePaths = Array.isArray(p.permissions?.fileSystem?.write)
+        ? p.permissions.fileSystem.write.filter((x): x is string => typeof x === 'string')
+        : []
+      const extraCapabilities: string[] = []
+      if (p.permissions?.network?.enabled === true) {
+        extraCapabilities.push('network')
+      }
+      const fsEntries = p.permissions?.fileSystem?.entries
+      if (Array.isArray(fsEntries) && fsEntries.length > 0) {
+        extraCapabilities.push('extra_filesystem')
+        for (const entry of fsEntries) {
+          if (typeof entry?.path === 'string' && entry.path.trim()) {
+            writePaths.push(entry.path.trim())
+          }
+        }
+      }
+      return buildApprovalFacts({
+        ...base,
+        rawToolName: 'permissions',
+        effectKind: 'other',
+        cwd: p.cwd ?? baseCwd,
+        readPaths,
+        writePaths,
+        ...(extraCapabilities.length > 0 ? { extraCapabilities } : {}),
+      })
+    }
+    if (method === 'mcpServer/elicitation/request') {
+      const p = params as {
+        serverName?: string
+        _meta?: Record<string, unknown> | null
+      }
+      const server = typeof p.serverName === 'string' ? p.serverName.trim() : ''
+      const m = p._meta && typeof p._meta === 'object' ? p._meta : null
+      const toolName =
+        typeof m?.tool_name === 'string' && m.tool_name.trim()
+          ? m.tool_name.trim()
+          : typeof m?.tool_title === 'string' && m.tool_title.trim()
+            ? m.tool_title.trim()
+            : 'unknown'
+      const rawToolName = server ? `mcp__${server}__${toolName}` : toolName
+      const rawArgs =
+        m?.tool_params && typeof m.tool_params === 'object' && !Array.isArray(m.tool_params)
+          ? (m.tool_params as Record<string, unknown>)
+          : null
+      return buildApprovalFacts({
+        ...base,
+        rawToolName,
+        effectKind: 'mcp',
+        cwd: baseCwd,
+        rawArgs,
+        ...(server ? { knownMcpServers: [server] } : {}),
+      })
+    }
+    return null
   }
 
   // Turns.
@@ -3016,4 +3224,36 @@ function listedTitle(thread: Thread): string | null {
     if (collapsed !== '') return collapsed
   }
   return null
+}
+
+const TRUSTED_CODEX_SHELL_PATHS = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  '/bin/sh',
+  '/bin/bash',
+  '/bin/zsh',
+  '/usr/bin/sh',
+  '/usr/bin/bash',
+  '/usr/bin/zsh',
+  '/usr/local/bin/bash',
+  '/usr/local/bin/zsh',
+  '/opt/homebrew/bin/bash',
+  '/opt/homebrew/bin/zsh',
+])
+
+/** Unwraps Codex's single-step trusted system shell launcher so RuleEngine inspects the inner command. */
+function unwrapCodexShellCommand(command: string): string {
+  const steps = commandSteps(command)
+  const [shell, flag, script, ...more] = steps?.length === 1 ? steps[0]! : []
+  if (
+    shell !== undefined &&
+    TRUSTED_CODEX_SHELL_PATHS.has(shell) &&
+    (flag === '-c' || flag === '-lc') &&
+    script !== undefined &&
+    more.length === 0
+  ) {
+    return script
+  }
+  return command
 }

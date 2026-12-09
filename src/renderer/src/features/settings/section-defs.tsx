@@ -91,6 +91,7 @@ import { useIslandDescription } from './island-state'
 import { useStartedSessionRows } from './started-sessions'
 import { useUserCommandsRolesRows } from './user-commands-roles'
 import { useWorkflowRows } from './workflow-settings'
+import { useApprovalSettingsRows } from './approval-settings'
 import { useBotSettingsRows } from './bot-settings'
 import {
   AgentListItem,
@@ -945,6 +946,7 @@ export function useAgentsSection(): SectionDef {
   const workflowRows = useWorkflowRows()
   const botRows = useBotSettingsRows()
   const userCommandsRolesRows = useUserCommandsRolesRows()
+  const approvalRows = useApprovalSettingsRows()
   // The footer goes under the list, so the workflow groups after it keep their own notes.
   const list: GroupDef =
     agents.length === 0
@@ -1012,6 +1014,7 @@ export function useAgentsSection(): SectionDef {
       ...workflowRows,
       ...botRows,
       ...userCommandsRolesRows,
+      ...approvalRows,
     ],
     itemPage: (agentId) => <AgentPage agentId={agentId as AgentId} />,
   }

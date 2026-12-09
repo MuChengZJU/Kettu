@@ -400,7 +400,7 @@ export function InboxView({ rows }: { rows: OverviewRow[] }) {
         targets.map((item) => {
           const opt = item.batchOptions!
           const optionId = decision === 'allow' ? opt.allowOnceId : opt.denyId
-          return respondToPermission(item.sessionId, opt.requestId, optionId)
+          return respondToPermission(item.sessionId, opt.requestId, optionId, undefined, true)
         }),
       )
       let failed = 0

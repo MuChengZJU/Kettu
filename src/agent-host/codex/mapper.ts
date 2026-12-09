@@ -395,6 +395,8 @@ interface ReasoningParts {
 export class ThreadMapper {
   /** What each running command printed so far. */
   private readonly outputs = new Map<string, string>()
+  /** Raw FileUpdateChange entries captured before display truncation, keyed by item id. */
+  private readonly rawFileChanges = new Map<string, readonly FileUpdateChange[]>()
   /** The thoughts each reasoning item made so far, one per part, by the item's id. */
   private readonly reasoningParts = new Map<string, ReasoningParts>()
   /** Thoughts with a summary, whose raw reasoning is not shown beside it. */
@@ -415,6 +417,11 @@ export class ThreadMapper {
   /** Updates the `codexHome` and `cwd` metadata used when formatting config warnings. */
   setConfigContext(configContext: CodexConfigWarningContext): void {
     this.configContext = { ...this.configContext, ...configContext }
+  }
+
+  /** Returns the latest raw FileUpdateChange list for a `fileChange` item, if observed. */
+  fileChangesOf(itemId: string): readonly FileUpdateChange[] | undefined {
+    return this.rawFileChanges.get(itemId)
   }
 
   private addConfigWarning(
@@ -472,6 +479,7 @@ export class ThreadMapper {
         this.appendOutput(ctx, out, p.itemId as string, p.delta as string)
         break
       case 'item/fileChange/patchUpdated':
+        this.rawFileChanges.set(p.itemId as string, p.changes as FileUpdateChange[])
         this.updateTool(ctx, out, p.itemId as string, {
           content: fileChangeContent(p.changes as FileUpdateChange[]),
           locations: changedPaths(p.changes as FileUpdateChange[]),
@@ -564,6 +572,7 @@ export class ThreadMapper {
         this.command(ctx, out, item, done)
         break
       case 'fileChange':
+        this.rawFileChanges.set(item.id, item.changes)
         this.tool(ctx, out, item.id, {
           title: t('codex.tool.editFiles'),
           toolKind: 'edit',

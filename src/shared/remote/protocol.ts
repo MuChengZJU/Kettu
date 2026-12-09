@@ -3,6 +3,8 @@
 // channel's other JSON messages are the host protocol's requests, responses and events, as a
 // window's port carries them.
 
+import { HARNESS_IDS, type HarnessId } from '../agents'
+import type { WelcomeApprovalInfo } from '../approval'
 import type { Platform } from '../platform'
 import { parseDirectAddress } from './address'
 import { DEVICE_ID, isDeviceModel, normalizeDeviceName } from './device'
@@ -86,6 +88,12 @@ export const SESSION_LIST_DELTA_FEATURE = 'session-list-delta'
  * ownership metadata for cross-host Bot work dispatches.
  */
 export const SESSION_SCOPE_FEATURE = 'session-scope'
+
+/**
+ * The welcome's feature of a host running the unified approval interceptor engine.
+ */
+export const APPROVAL_V3_FEATURE = 'approval-v3'
+export const APPROVAL_ENGINE_FEATURE = 'approval-engine'
 
 /**
  * 大响应流式分块传输能力：客户端在 hello 中声明后，超过 64 KiB 的纯 JSON RPC 回答
@@ -249,6 +257,8 @@ export interface Welcome {
   clientId?: string
   /** 仅 daemon 主机携带：自建中继豁免标记及代签发账号所需的客户端元数据。 */
   daemon?: WelcomeDaemon
+  /** Unified approval interceptor capability metadata; absent from older hosts. */
+  approval?: WelcomeApprovalInfo
 }
 
 /**
@@ -556,6 +566,7 @@ export function parseWelcome(value: unknown): Welcome | null {
     account,
     clientId,
     daemon,
+    approval,
   } = value as Record<string, unknown>
   if (type !== 'welcome' || !isVersion(protocol)) return null
   if (protocol < MIN_PROTOCOL_VERSION || protocol > PROTOCOL_VERSION) return null
@@ -592,11 +603,39 @@ export function parseWelcome(value: unknown): Welcome | null {
   }
   const parsedDaemon = parseWelcomeDaemon(daemon)
   if (parsedDaemon) welcome.daemon = parsedDaemon
+  const parsedApproval = parseWelcomeApproval(approval)
+  if (parsedApproval) welcome.approval = parsedApproval
   if (protocol < RESUME_VERSION) return welcome
   if (typeof resume === 'string' && TOKEN.test(resume)) welcome.resume = resume
   const request = (resumed as { request?: unknown } | null | undefined)?.request
   if (isCount(request)) welcome.resumed = { request }
   return welcome
+}
+
+const KNOWN_APPROVAL_HARNESSES: ReadonlySet<string> = new Set(HARNESS_IDS)
+
+function parseWelcomeApproval(value: unknown): WelcomeApprovalInfo | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const o = value as Record<string, unknown>
+  if (o.version !== 1 || typeof o.enabled !== 'boolean') return undefined
+  if (
+    typeof o.policyVersion !== 'number' ||
+    !Number.isInteger(o.policyVersion) ||
+    o.policyVersion < 1
+  ) {
+    return undefined
+  }
+  const managedHarnesses = Array.isArray(o.managedHarnesses)
+    ? o.managedHarnesses.filter(
+        (h): h is HarnessId => typeof h === 'string' && KNOWN_APPROVAL_HARNESSES.has(h),
+      )
+    : []
+  return {
+    version: 1,
+    enabled: o.enabled,
+    policyVersion: o.policyVersion,
+    managedHarnesses,
+  }
 }
 
 /** The newest version both sides speak, or which side has to be updated when there is none. */

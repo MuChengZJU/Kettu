@@ -6,6 +6,7 @@
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { BrowserWindow, MessageChannelMain, type MessagePortMain, type WebContents } from 'electron'
+import type { WelcomeApprovalInfo } from '@shared/approval'
 import type { DaemonDelegationMode } from '@shared/account-api'
 import type {
   AdminAnswer,
@@ -172,6 +173,8 @@ export interface RemoteHostDeps {
     channel: string
     payload: unknown
   }): void
+  /** Live unified approval interceptor status for Welcome announcements. */
+  approval?(): WelcomeApprovalInfo
   /** A port to the agent host for a device's session, or null while it is not running. */
   openPort(device: PortDevice): MessagePortMain | null
   /**
@@ -573,6 +576,13 @@ export class RemoteHost {
         ...(approved && masterKeyBase64 ? { masterKeyBase64 } : {}),
       }) ?? false
     )
+  }
+
+  /** Tells the process when approval interceptor coverage changed; each start reads it. */
+  approvalChanged(): void {
+    const approval = this.deps.approval?.()
+    if (!approval) return
+    this.host?.post({ type: 'remote-host:approval', approval })
   }
 
   /** Tells the process when the relay to use changed; each start reads it. */
@@ -1300,6 +1310,7 @@ export class RemoteHost {
       ...(this.deps.blockedForwardPorts
         ? { blockedForwardPorts: this.deps.blockedForwardPorts() }
         : {}),
+      ...(this.deps.approval ? { approval: this.deps.approval() } : {}),
       relay: this.initRelay(identity !== null),
       push: this.deps.pushUrl,
       waiting: this.waiting,

@@ -2,6 +2,7 @@ import { Shield01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { TFunction } from 'i18next'
+import { isFullAccessMode } from '@shared/agents'
 import {
   botChatCeiling,
   botChatLevel,
@@ -32,6 +33,7 @@ import { NO_PROJECT_ICON } from '@renderer/features/shell/no-project-icon'
 import { ProjectMark } from '@renderer/features/shell/project-icon'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useSessionsStore } from '@renderer/stores/sessions'
+import { useThreadsStore } from '@renderer/stores/threads'
 import { WORKTREE_ICON } from '../worktree/worktree-icon'
 import { WorktreeHint } from '../worktree/worktree-tag'
 import { HostChip } from './host-chip'
@@ -53,6 +55,16 @@ export function SessionPlace({
   const scratch = useSessionsStore((s) => s.byId[sessionId]?.scratch ?? false)
   const worktree = useSessionsStore((s) => s.byId[sessionId]?.worktree)
   const projectOwner = useSessionsStore((s) => s.byId[sessionId]?.projectOwner)
+  const isFullAccess = useThreadsStore((s) => {
+    const modeOpt = s.replicas[sessionId]?.state?.session.config.find((o) => o.category === 'mode')
+    const effective =
+      modeOpt?.pending && typeof modeOpt.pending.value === 'string'
+        ? modeOpt.pending.value
+        : typeof modeOpt?.value === 'string'
+          ? modeOpt.value
+          : undefined
+    return isFullAccessMode(effective)
+  })
   const project = useProjectsStore((s) =>
     findProjectForSession(s.projects, { projectPath, projectOwner }),
   )
@@ -103,6 +115,15 @@ export function SessionPlace({
           )}
         </TooltipContent>
       </Tooltip>
+      {isFullAccess ? (
+        <Tooltip>
+          <TooltipTrigger render={<span className="ks-place-tag" tabIndex={0} />}>
+            <span aria-hidden className="ks-place-tag__dot" />
+            <span>{t('place.fullModeTag')}</span>
+          </TooltipTrigger>
+          <TooltipContent>{t('place.fullModeHint')}</TooltipContent>
+        </Tooltip>
+      ) : null}
     </>
   )
 }
