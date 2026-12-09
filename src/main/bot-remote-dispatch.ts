@@ -1,3 +1,4 @@
+import { latestWorkSessionReply } from '../agent-host/carried-context'
 // 桌面端主进程与 Headless Daemon 共用的 Bot 跨主机调度与远端桥接分发器：
 // 统一路由全部 BotRemoteCall 变体，透传权限范围与归属元数据，对旧版远端主机安全降级，
 // 并借助 TypeScript 穷尽检查防止桌面端与 Daemon 再次出现分支漂移。
@@ -540,13 +541,12 @@ export async function readRemoteBotSessionReply(params: {
   const snap = (await callHost(call.hostId, 'sessions.snapshot', {
     sessionId: call.sessionId,
   })) as SessionSnapshot
-  const lastAgent = [...(snap.entries ?? [])]
-    .reverse()
-    .find((entry) => entry.kind === 'agent' && entry.markdown.trim().length > 0)
-  return {
-    ok: true,
-    data: lastAgent && lastAgent.kind === 'agent' ? lastAgent.markdown : null,
+  let reply = latestWorkSessionReply(snap.entries ?? [])
+  if (!reply) {
+    const inspected = await callHost(call.hostId, 'sessions.toolInspect', { sessionId: call.sessionId }).catch(() => null) as { lastReply?: string } | null
+    if (typeof inspected?.lastReply === 'string' && inspected.lastReply.trim()) reply = inspected.lastReply
   }
+  return { ok: true, data: reply }
 }
 
 /** 将远端主机推送的 `session.summary` 统一转换为 Bot 桥的 `session_update` 事件。 */
