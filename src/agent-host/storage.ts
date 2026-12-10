@@ -846,6 +846,27 @@ function routineOf(value: unknown): Routine | null {
   if (value.allowSubsessions !== undefined && typeof value.allowSubsessions !== 'boolean') {
     return null
   }
+  const authorization = value.authorization
+  if (
+    authorization !== undefined &&
+    (!Array.isArray(authorization) ||
+      !authorization.every(
+        (row) =>
+          isRecord(row) &&
+          typeof row.principalId === 'string' &&
+          /^routine-principal:[0-9a-f]{64}$/.test(row.principalId) &&
+          (row.actor === 'user' || row.actor === `agent:${row.principalId}`) &&
+          (row.botId === null || typeof row.botId === 'string') &&
+          (row.projectPath === null || typeof row.projectPath === 'string') &&
+          typeof row.resets === 'boolean' &&
+          [row.grant, row.requested, row.effective].every(
+            (level) =>
+              typeof level === 'string' &&
+              ['manual', 'read', 'write', 'commands', 'full'].includes(level),
+          ),
+      ))
+  )
+    return null
   let readRoots: string[] | undefined
   if (value.readRoots !== undefined) {
     if (
@@ -868,6 +889,10 @@ function routineOf(value: unknown): Routine | null {
     name,
     prompt,
     agentId: agentId as Routine['agentId'],
+    ...(authorization !== undefined ? { authorization } : {}),
+    ...(value.authorizationNeedsReview !== undefined
+      ? { authorizationNeedsReview: true as const }
+      : {}),
     projectPath: value.projectPath as string | null,
     ...(readRoots ? { readRoots } : {}),
     ...(typeof value.botId === 'string' && value.botId.length > 0 ? { botId: value.botId } : {}),
@@ -1333,6 +1358,10 @@ function routineRefOf(value: unknown): { routine?: RoutineRef } {
   return {
     routine: {
       routineId: value.routineId,
+      ...(value.projectGrantFull === true ? { projectGrantFull: true as const } : {}),
+      ...(typeof value.authorizationRevision === 'number'
+        ? { authorizationRevision: value.authorizationRevision }
+        : {}),
       runId: value.runId,
       trigger: value.trigger,
       scheduledFor: value.scheduledFor,

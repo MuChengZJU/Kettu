@@ -1855,6 +1855,7 @@ export type RoutineAction = 'create' | 'update' | 'delete' | 'run'
 
 /** A Routine's settings as its card shows them, with the model and effort by their names. */
 export interface RoutineCardFields {
+  authority?: Omit<import('./routines').RoutineAttribution, 'resets'>
   name: string
   prompt: string
   schedule: Schedule

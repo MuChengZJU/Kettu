@@ -37,13 +37,32 @@ export interface RoutineOption {
 
 /** The routine and run reference a run's session carries. */
 export interface RoutineRef {
+  authorizationRevision?: number
+  /** Full access derived from a project grant remains inside that project. */
+  projectGrantFull?: true
   routineId: string
   runId: string
   trigger: RunTrigger
   scheduledFor: number | null // the scheduled time it stands for; null for Run now
 }
 
+/** Host-issued identity of a durable grant. The project and Bot are local to this host. */
+export type RoutinePrincipalId = `routine-principal:${string}`
+export type RoutineLevel = 'manual' | 'read' | 'write' | 'commands' | 'full'
+export interface RoutineAttribution {
+  principalId: RoutinePrincipalId
+  botId: string | null
+  projectPath: string | null
+  actor: 'user' | `agent:${string}`
+  grant: RoutineLevel
+  requested: RoutineLevel
+  effective: RoutineLevel
+  resets: boolean
+}
+
 export interface Routine {
+  authorization?: RoutineAttribution[]
+  authorizationNeedsReview?: true
   id: string // 'r-' and 12 hex digits
   name: string // the user's, or the prompt's first line cut to 60 characters
   prompt: string // sent as written
@@ -93,7 +112,13 @@ export const ROUTINE_ID = /^r-[0-9a-f]{12}$/
 /** A new routine, as the renderer asks for one; the host adds the rest. */
 export type RoutineDraft = Omit<
   Routine,
-  'id' | 'createdAt' | 'updatedAt' | 'checkedThrough' | 'enabled'
+  | 'authorizationNeedsReview'
+  | 'authorization'
+  | 'id'
+  | 'createdAt'
+  | 'updatedAt'
+  | 'checkedThrough'
+  | 'enabled'
 >
 
 /** What `routines.update` changes: any field of the draft, and the switch. */

@@ -252,6 +252,16 @@ function RoutineRows({ entry, hostId }: { entry: Entry; hostId: string | null })
           </li>
         ))}
       </ul>
+      {routine.authority && (
+        <p>
+          {routine.authority.botId ?? routine.authority.actor} ·{' '}
+          {t('routineChange.grantCeiling', {
+            grant: routine.authority.grant,
+            requested: routine.authority.requested,
+            effective: routine.authority.effective,
+          })}
+        </p>
+      )}
       {showPrompt && (
         <div className="ks-routine-rows__block">
           <span className="ks-routine-rows__label">{labels.prompt}</span>

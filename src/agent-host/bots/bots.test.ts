@@ -406,6 +406,24 @@ describe('BotManager & BotTools', () => {
     await rm(tmpDir, { recursive: true, force: true })
   })
 
+  it('reads each Routine principal grant from its own persisted Bot and project after revocation', async () => {
+    const project = path.join(tmpDir, 'project')
+    const create = (handle: string, level: 'read' | 'full') =>
+      manager.create({
+        handle,
+        name: handle,
+        agentId: 'claude-code',
+        grants: [{ kind: 'project', hostId: null, path: project, level }],
+      })
+    const a = await create('first', 'read')
+    const b = await create('second', 'full')
+    expect(manager.persistentRoutineGrant(a.id, project)).toBe('read')
+    expect(manager.persistentRoutineGrant(a.id, path.join(tmpDir, 'other'))).toBeNull()
+    await manager.update(a.id, { grants: [] })
+    expect(manager.persistentRoutineGrant(a.id, project)).toBeNull()
+    expect(manager.persistentRoutineGrant(b.id, project)).toBe('full')
+  })
+
   it('creates a Bot on any enabled harness with MCP, refusing a taken handle or a harness without MCP', async () => {
     const bot = await manager.create({
       name: '研发管家',

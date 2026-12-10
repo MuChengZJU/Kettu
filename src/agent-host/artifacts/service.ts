@@ -2704,6 +2704,20 @@ export class ArtifactService {
     const routines = this.deps.routines
     if (routines && isRoutineToolName(name)) {
       try {
+        if (
+          (name === 'create_routine' || name === 'update_routine') &&
+          (!grant ||
+            !('sessionId' in grant) ||
+            grant.sessionId !== caller.sessionId ||
+            caller.subagent)
+        ) {
+          return {
+            isError: true,
+            content: [
+              { type: 'text', text: 'Routine changes require a session-bound credential.' },
+            ],
+          }
+        }
         return await routines.call(caller, name, input)
       } catch (error) {
         this.deps.log('error', `${name} failed: ${(error as Error).message}`)

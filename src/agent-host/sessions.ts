@@ -1203,6 +1203,8 @@ export interface SessionManagerDeps {
   /** The host's settings, read as a turn starts for whether a title is to be written. */
   settings: () => HostSettings
   /** What a routine's run hears of its session; set once the routines manager exists. */
+  routineHeadless?: boolean
+  routineAuthority?(id: string, revision?: number): import('@shared/routines').RoutineLevel
   routine?: RoutineSessionHooksRef
   /** Returns the workspace-scoped permission boundary restored for one of a Bot's chats. */
   botMainScope?(botId: string, agentId: AgentId, sessionId: string): PermissionScope | null
@@ -26741,7 +26743,15 @@ export class SessionManager {
       live.record.origin === 'routine' &&
       !live.routineTurnEnded &&
       !live.record.bot &&
-      live.record.permissionPolicy?.level === 'full-access'
+      !live.record.routine?.projectGrantFull &&
+      live.record.permissionPolicy?.source === 'explicit' &&
+      live.record.permissionPolicy.level === 'full-access' &&
+      (!this.deps.routineAuthority ||
+        (!!live.record.routine &&
+          this.deps.routineAuthority(
+            live.record.routine.routineId,
+            live.record.routine.authorizationRevision,
+          ) === 'full'))
     )
   }
 
@@ -27073,10 +27083,21 @@ export class SessionManager {
 
   private approvalSettlementGuard(live: Live): () => boolean {
     const chain = this.approvalChain(live)
-    const state = (node: Live) => JSON.stringify([
-      node.record.agentId, node.record.origin, node.record.bot?.botId,
-      sessionWorkspace(node.record, this.deps.platform), node.routineScope, this.currentSessionMode(node),
-    ])
+    const state = (node: Live) =>
+      JSON.stringify([
+        node.record.agentId,
+        node.record.origin,
+        node.record.bot?.botId,
+        node.record.archivedAt,
+        node.record.routine &&
+          this.deps.routineAuthority?.(
+            node.record.routine.routineId,
+            node.record.routine.authorizationRevision,
+          ),
+        sessionWorkspace(node.record, this.deps.platform),
+        node.routineScope,
+        this.currentSessionMode(node),
+      ])
     const snapshots = chain.map(state)
     const version = this.deps.approvalEngine?.getPolicyVersion()
     const grants = this.deps.approvalEngine?.grants.settlementGuard(chain.map(node => node.id))
@@ -27126,6 +27147,79 @@ export class SessionManager {
       policyVersion: number
     } | null = null
 
+    const routineLimit = (node: Live) => {
+      if (!this.deps.routineAuthority || node.record.origin !== 'routine' || node.routineTurnEnded)
+        return null
+      if (!node.record.routine || node.record.archivedAt !== undefined) return 'manual'
+      const cap = this.deps.routineAuthority(
+        node.record.routine.routineId,
+        node.record.routine.authorizationRevision,
+      )
+      if (
+        node.routineScope === null &&
+        (node.record.permissionPolicy?.source !== 'explicit' || !node.record.permissionPolicy.level)
+      )
+        return 'manual'
+      return cap
+    }
+    const routineWithin = (node: Live) => {
+      const cap = routineLimit(node)
+      if (cap === null || (cap === 'full' && !node.record.routine?.projectGrantFull)) return true
+      if (cap === 'manual') return false
+      const facts = request.facts
+      if (
+        facts &&
+        (facts.completeness !== 'complete' ||
+          facts.extraCapabilities?.length ||
+          (cap === 'read' &&
+            (facts.paths.write.length ||
+              facts.paths.delete.length ||
+              facts.commands.length ||
+              facts.urls.length ||
+              !['read', 'search'].includes(facts.effectKind))))
+      )
+        return false
+      if (facts) {
+        const paths = [...facts.paths.read, ...facts.paths.write, ...facts.paths.delete]
+        const { readRoots, writeRoots } = this.scopeExtraRoots(node)
+        if (
+          paths.some(
+            (p) =>
+              !p.canonical ||
+              !withinScope(
+                {
+                  level: cap === 'read' ? 'read' : cap === 'write' ? 'edit' : 'commands',
+                  web: false,
+                },
+                workDir(node.record),
+                {
+                  toolKind: facts.paths.read.includes(p) ? 'read' : 'edit',
+                  locations: [p.canonical],
+                },
+                this.deps.platform,
+                readRoots,
+                { writeRoots },
+              ),
+          )
+        )
+          return false
+      }
+      return (
+        this.routineAnswer(
+          live,
+          {
+            level: cap === 'read' ? 'read' : cap === 'write' ? 'edit' : 'commands',
+            web: false,
+          },
+          request,
+          node,
+        ) !== null
+      )
+    }
+    const headless =
+      this.autoFixSessions.has(live.id) ||
+      (this.deps.routineHeadless === true &&
+        this.approvalChain(live).some((node) => routineLimit(node) !== null))
     let shadow: (() => Promise<import('@shared/approval-provider').ShadowHint | null>) | undefined
     let grant: GrantCandidate | null = null
     let canSettle: (() => boolean) | undefined
@@ -27187,6 +27281,9 @@ export class SessionManager {
         const within =
           (!routine || this.routineAnswer(live, node.routineScope!, request, node) !== null) &&
           (!task || this.stepAnswer(live, request, node) !== null)
+        const cap = routineLimit(node)
+        if (cap !== null && (cap !== 'full' || node.record.routine?.projectGrantFull))
+          return { routine: true, task, within: within && routineWithin(node) }
         return { routine: routine || explicitRead, task, within }
       }
       const contextCurrent = this.approvalSettlementGuard(live)
@@ -27222,13 +27319,23 @@ export class SessionManager {
         hostId: this.deps.approvalHostId ?? this.deps.hostId ?? 'local',
         interactive: false,
         sessionGrant: () => grant !== null && engine.grants.match(grant),
-        headless: this.autoFixSessions.has(live.id),
+        headless,
         facts: request.facts!,
         options: request.options,
         ceiling: {
           mode: effectiveMode,
-          ...(isFullAccessMode(this.currentSessionMode(live) ?? undefined) ? { fullAccessRedlineCoverage: this.fullAccessCoverage(live) } : {}),
-          ...(chain.some(node => node.record.origin === 'routine' && !node.routineTurnEnded && node.record.permissionPolicy?.level === 'full-access') ? { routinePermissionMode: 'full-access' } : {}),
+          ...(isFullAccessMode(this.currentSessionMode(live) ?? undefined)
+            ? { fullAccessRedlineCoverage: this.fullAccessCoverage(live) }
+            : {}),
+          ...(chain.some(
+            (node) =>
+              node.record.origin === 'routine' &&
+              !node.routineTurnEnded &&
+              (node.record.permissionPolicy?.level === 'full-access' ||
+                node.record.routine?.projectGrantFull === true),
+          )
+            ? { routinePermissionMode: 'full-access' }
+            : {}),
           additionalDirectories: directories,
           scopeActive: anyScopeActive,
           withinScope: scopeAllowed,
@@ -27323,6 +27430,21 @@ export class SessionManager {
       }
     }
 
+    if (!isInteractive && !approvalAsk && !this.approvalChain(live).every(routineWithin)) {
+      approvalAsk = {
+        manualOnce: true,
+        allowBatchAutoResolve: false,
+        allowedActors: ['user'],
+        risk: 'risky',
+        ruleId: 'ceiling:routine',
+        explanation: 'Routine authorization requires confirmation.',
+        filteredOptions: request.options.filter(
+          (option) => option.kind === 'allow_once' || option.kind === 'reject_once',
+        ),
+        allowSessionOption: false,
+        policyVersion: this.deps.approvalEngine?.getPolicyVersion() ?? 1,
+      }
+    }
     const gateEntry = live.thread.byId[request.toolEntryId]
     const isBotSession = Boolean(
       live.record.bot && (live.record.origin === 'bot_main' || live.record.origin === 'bot_work'),
@@ -27551,7 +27673,7 @@ export class SessionManager {
     }
     // Headless AutoFix sessions have no interactive UI prompt; anything outside their workspace
     // permission scope must be rejected immediately rather than hanging indefinitely.
-    if (this.autoFixSessions.has(live.id)) {
+    if (headless) {
       const deny = request.options.find((option) => option.kind === 'reject_once')
       this.emit(live, [
         {

@@ -2641,6 +2641,7 @@
     "row": "{{what}}: {{from}} → {{to}}"
   },
   "routineChange": {
+    "grantCeiling": "Source grant {{grant}} · Requested {{requested}} · Capped at {{effective}}",
     "title_create": "New routine",
     "title_update": "Change routine",
     "title_delete": "Delete routine",

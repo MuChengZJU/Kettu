@@ -2529,6 +2529,7 @@
     "row": "{{what}}：{{from}} → {{to}}"
   },
   "routineChange": {
+    "grantCeiling": "来源授权上限 {{grant}} · 请求 {{requested}} · 被钳制到 {{effective}}",
     "title_create": "新建定时任务",
     "title_update": "修改定时任务",
     "title_delete": "删除定时任务",

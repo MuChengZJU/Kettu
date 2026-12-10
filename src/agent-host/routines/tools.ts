@@ -5,6 +5,7 @@
 // page: any installed and enabled agent, a schedule that runs, and its defaults where none is
 // named.
 
+import { randomUUID } from 'node:crypto'
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import type { AgentOptions, AgentStatus, RoutineList } from '@shared/agent-host'
 import { harnessOf, type AgentId, type HarnessId } from '@shared/agents'
@@ -46,6 +47,14 @@ import type {
   RoutineChangeEntry,
   RoutineChangeOutcome,
 } from '@shared/thread'
+import {
+  clampDraft,
+  requestedLevel,
+  stricter,
+  type ConfirmedWriter,
+  type SourceGrant,
+} from './authority'
+import type { RoutineLevel } from '@shared/routines'
 import type { Caller } from '../artifacts/tools'
 import { pickedValues, type StartPick } from '../started-options'
 import { modelOption } from '../workflow/host-agents'
@@ -296,8 +305,10 @@ export type RoutineAnswer = { decision: 'confirm' } | { decision: 'decline' | 'e
 
 export interface RoutineToolsDeps {
   list(): Promise<RoutineList>
-  create(draft: RoutineDraft): Promise<RoutineView>
-  update(routineId: string, changes: RoutineChanges): Promise<RoutineView>
+  source(sessionId: string, project: string | null, proposalId: string): SourceGrant
+  ceiling(id: string, revision?: number): RoutineLevel
+  create(draft: RoutineDraft, writer?: ConfirmedWriter): Promise<RoutineView>
+  update(routineId: string, changes: RoutineChanges, writer?: ConfirmedWriter): Promise<RoutineView>
   delete(routineId: string): Promise<void>
   runNow(routineId: string): Promise<RoutineRun>
   /** The agents of this host. */
@@ -621,7 +632,7 @@ export class RoutineTools {
         name === CREATE_ROUTINE
           ? await this.planCreate(caller, input)
           : name === UPDATE_ROUTINE
-            ? await this.planUpdate(input)
+            ? await this.planUpdate(caller, input)
             : name === DELETE_ROUTINE
               ? await this.planDelete(input)
               : await this.planRun(input)
@@ -925,6 +936,39 @@ export class RoutineTools {
     return view
   }
 
+  private authorize(caller: Caller, card: RoutineCardFields, existing?: RoutineView) {
+    const source = this.deps.source
+    const proposalId = randomUUID()
+    const read = () => source(caller.sessionId, card.projectPath, proposalId)
+    const initial = read()
+    const limit = (): RoutineLevel => {
+      if (!existing) return 'full'
+      if (existing.projectPath !== card.projectPath) return 'manual'
+      return this.deps.ceiling(existing.id, existing.authorization?.length ?? 0)
+    }
+    const requested = requestedLevel(card)
+    const effective = stricter(stricter(requested, initial.grant), limit())
+    card.authority = { ...initial, requested, effective }
+    if (effective !== 'full') clampDraft(card, effective)
+    return (draft: RoutineDraft, revision: number) => {
+      if (
+        revision !== (existing?.authorization?.length ?? 0) ||
+        draft.projectPath !== card.projectPath ||
+        requestedLevel(draft) !== requested
+      )
+        throw new Refusal('Routine changed. Request a new confirmation.')
+      const current = read()
+      if (
+        current.principalId !== initial.principalId ||
+        current.grant !== initial.grant ||
+        stricter(stricter(requested, current.grant), limit()) !== effective
+      ) {
+        throw new Refusal('Routine authority changed. Request a new confirmation.')
+      }
+      return current
+    }
+  }
+
   private async planCreate(
     caller: Caller,
     input: unknown,
@@ -985,10 +1029,11 @@ export class RoutineTools {
       keptRunSessions: DEFAULT_KEPT_RUN_SESSIONS,
     }
     const routine = this.cardOf({ ...draft, name: routineName(name, prompt), enabled: true })
+    const writer = this.authorize(caller, routine)
     return {
       ask: { action: 'create', routineId: null, routine, before: null, sessions: null },
       apply: async () => {
-        const view = await this.deps.create(draft)
+        const view = await this.deps.create(draft, writer)
         const next =
           view.nextRunAt === null ? '' : ` Its first run is at ${localTime(view.nextRunAt)}.`
         return {
@@ -1004,7 +1049,10 @@ export class RoutineTools {
     }
   }
 
-  private async planUpdate(input: unknown): Promise<Plan | { result: CallToolResult }> {
+  private async planUpdate(
+    caller: Caller,
+    input: unknown,
+  ): Promise<Plan | { result: CallToolResult }> {
     const o = fields(input, ['routine', ...Object.keys(SETTINGS), 'enabled'])
     const view = await this.routineView(o)
     const now = this.now()
@@ -1063,7 +1111,7 @@ export class RoutineTools {
     }
     if ('permissionMode' in o && o.permissionMode !== undefined) {
       const nextMode = permissionModeOf(o.permissionMode) ?? null
-      if (nextMode !== (view.permissionMode ?? null)) changes.permissionMode = nextMode
+      changes.permissionMode = nextMode
     }
     if (o.allowSubsessions !== undefined && o.allowSubsessions !== null) {
       const nextAllow = allowSubsessionsOf(o.allowSubsessions)
@@ -1111,10 +1159,11 @@ export class RoutineTools {
       trigger: changes.trigger ?? view.trigger,
       enabled,
     })
+    const writer = this.authorize(caller, after, view)
     return {
       ask: { action: 'update', routineId: view.id, routine: after, before, sessions: null },
       apply: async () => {
-        const next = await this.deps.update(view.id, changes)
+        const next = await this.deps.update(view.id, changes, writer)
         const changed = Object.keys(changes).map((key) => (key === 'trigger' ? 'schedule' : key))
         const when =
           next.nextRunAt === null

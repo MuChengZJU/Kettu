@@ -544,6 +544,152 @@ describe('SessionManager unified approval gates', () => {
     await expect(run).resolves.toMatchObject({ ok: true })
   })
 
+  it('rechecks a running Routine for each outside read, project read and revoked headless request', async () => {
+    let limit: 'full' | 'read' | 'manual' = 'full'
+    const { sessions, getTarget, endTurn } = createSessionGate(tmpDir, undefined, {
+      routineAuthority: () => limit,
+      routineHeadless: true,
+    })
+    managers.push(sessions)
+    await sessions.load()
+    const run = await sessions.createRun({
+      agentId: 'pi',
+      projectPath: projectDir,
+      options: {},
+      prompt: 'Inspect files',
+      routine: {
+        routineId: 'r-000000000001',
+        runId: 'test-run',
+        trigger: 'schedule',
+        scheduledFor: null,
+      },
+      scope: { level: 'commands', web: true },
+      mode: null,
+      permissionMode: 'full-access',
+    })
+    const read = async (id: string, target: string) => {
+      const request = makeToolRequest(id, 'Read', 'read')
+      const patch = request.output!.patches[0]
+      if (patch?.op === 'entry.add' && patch.entry.kind === 'tool')
+        patch.entry.locations = [{ path: target }]
+      const facts = await buildApprovalFacts({
+        harness: 'pi',
+        agentId: 'pi',
+        origin: 'routine',
+        sessionId: run.id,
+        toolCallId: request.toolCallId,
+        rawToolName: 'read',
+        effectKind: 'read',
+        cwd: projectDir,
+        readPaths: [target],
+      })
+      return getTarget()!.requestPermission({ ...request, facts }, new AbortController().signal)
+    }
+    const outside = path.join(tmpDir, 'ordinary.txt')
+    expect(await read('full', outside)).toEqual({ optionId: 'allow-once' })
+    limit = 'read'
+    expect(await read('inside', path.join(projectDir, 'ordinary.txt'))).toEqual({
+      optionId: 'allow-once',
+    })
+    expect(await read('outside', outside)).toEqual({ optionId: 'reject-once' })
+    limit = 'manual'
+    expect(await read('revoked', path.join(projectDir, 'ordinary.txt'))).toEqual({
+      optionId: 'reject-once',
+    })
+    endTurn()
+  })
+
+  it('keeps a full Routine subject inside its ancestor Bot project', async () => {
+    const { sessions, getTarget, endTurn } = createSessionGate(tmpDir, undefined, {
+      routineAuthority: () => 'full',
+      routineHeadless: true,
+    })
+    managers.push(sessions)
+    await sessions.load()
+    const run = await sessions.createRun({
+      agentId: 'pi',
+      projectPath: projectDir,
+      options: {},
+      prompt: 'Inspect project',
+      routine: {
+        routineId: 'r-000000000001',
+        runId: 'project-bound',
+        trigger: 'schedule',
+        scheduledFor: null,
+        projectGrantFull: true,
+      },
+      scope: { level: 'commands', web: false },
+      mode: null,
+    })
+    const request = makeToolRequest('outside-project', 'Read', 'read')
+    const outside = path.join(tmpDir, 'outside.txt')
+    const patch = request.output.patches[0]
+    if (patch?.op === 'entry.add' && patch.entry.kind === 'tool')
+      patch.entry.locations = [{ path: outside }]
+    const facts = await buildApprovalFacts({
+      harness: 'pi',
+      agentId: 'pi',
+      origin: 'routine',
+      sessionId: run.id,
+      toolCallId: request.toolCallId,
+      rawToolName: 'read',
+      effectKind: 'read',
+      cwd: projectDir,
+      readPaths: [outside],
+    })
+    expect(
+      await getTarget()!.requestPermission({ ...request, facts }, new AbortController().signal),
+    ).toEqual({ optionId: 'reject-once' })
+    endTurn()
+  })
+
+  it('requires a user when a Routine grant cannot be rechecked on a desktop host', async () => {
+    const { sessions, getTarget, endTurn } = createSessionGate(tmpDir, undefined, {
+      routineAuthority: () => 'manual',
+    })
+    managers.push(sessions)
+    await sessions.load()
+    const run = await sessions.createRun({
+      agentId: 'pi',
+      projectPath: projectDir,
+      options: {},
+      prompt: 'Read project',
+      routine: {
+        routineId: 'r-000000000001',
+        runId: 'missing-grant',
+        trigger: 'manual',
+        scheduledFor: null,
+      },
+      scope: { level: 'read', web: false },
+      mode: null,
+    })
+    const request = makeToolRequest('missing-grant', 'Read file', 'read')
+    const facts = await buildApprovalFacts({
+      harness: 'pi',
+      agentId: 'pi',
+      origin: 'routine',
+      sessionId: run.id,
+      toolCallId: request.toolCallId,
+      rawToolName: 'read',
+      effectKind: 'read',
+      cwd: projectDir,
+      readPaths: [path.join(projectDir, 'notes.txt')],
+    })
+    const answer = getTarget()!.requestPermission(
+      { ...request, facts },
+      new AbortController().signal,
+    )
+    const card = await vi.waitFor(async () => {
+      const entry = (await sessions.snapshot(run.id)).entries.find((e) => e.id === 'missing-grant')
+      if (entry?.kind !== 'tool' || !entry.permission)
+        throw new Error('Waiting for manual confirmation')
+      return entry.permission
+    })
+    await sessions.respond(run.id, card.requestId, { optionId: 'reject-once' })
+    expect(await answer).toEqual({ optionId: 'reject-once' })
+    endTurn()
+  })
+
   it('hard-denies a redline in an explicit full-access Routine at the session gate', async () => {
     const { sessions, getTarget, engine, audit, endTurn } = createHarness()
     await sessions.load()

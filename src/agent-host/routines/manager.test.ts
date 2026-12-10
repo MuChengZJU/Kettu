@@ -12,6 +12,9 @@ import type { RoutineCallName, RoutineCalls, RoutineRunStats } from './calls'
 import type { RoutineSessions, RunTurnResult } from './hooks'
 import { RoutinesManager, type RoutineBotBridge } from './manager'
 
+import { RoutineTools, type RoutineAsk } from './tools'
+import { principal, type LookupGrant } from './authority'
+
 const ID = 'r-0123456789ab'
 const NOW = Date.UTC(2026, 10, 25, 12)
 
@@ -137,6 +140,7 @@ class FakeRuns {
 
 function setup(overrides?: {
   file?: JsonFile<RoutinesFile>
+  lookupGrant?: LookupGrant
   initialRoutines?: Routine[]
   bots?: RoutineBotBridge
   platform?: Platform
@@ -160,6 +164,7 @@ function setup(overrides?: {
       }),
       save: (data: RoutinesFile) => saved.push(structuredClone(data)),
       flush: async () => {},
+      flushWritten: async () => true,
     } as unknown as JsonFile<RoutinesFile>)
   // What a client shows, fed by the events alone.
   const shown = new Map<string, RoutineView>()
@@ -197,6 +202,7 @@ function setup(overrides?: {
     summary: () => null,
   }
   const manager: RoutinesManager = new RoutinesManager({
+    ...(overrides?.lookupGrant ? { lookupGrant: overrides.lookupGrant } : {}),
     userDataPath: '/data',
     file,
     threads: store as unknown as ThreadStore,
@@ -812,6 +818,108 @@ describe('RoutinesManager', () => {
       const cleared = await h2.manager.update(standalone.id, { readRoots: [] })
       expect(cleared.readRoots).toBeUndefined()
       expect('readRoots' in cleared).toBe(false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('Routine durable principals', () => {
+  it('clamps the confirmed update on disk and at run start, rechecks revocation and isolates identical AgentIds', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-principals-'))
+    const grants = new Map<string, 'read' | 'full'>([
+      ['bot-a', 'read'],
+      ['bot-b', 'full'],
+    ])
+    const lookup: LookupGrant = (bot) => grants.get(bot) ?? 'manual'
+    const file = routinesFile(dir, () => {})
+    const h = setup({ file, lookupGrant: lookup })
+    try {
+      const cards: RoutineAsk[] = []
+      const tools = new RoutineTools({
+        list: () => h.manager.list(),
+        update: (...args) => h.manager.update(...args),
+        create: (...args) => h.manager.create(...args),
+        delete: (id) => h.manager.delete(id),
+        runNow: (id) => h.manager.runNow(id),
+        agents: () => [],
+        agentOptions: () => null,
+        readOptions: async () => {},
+        sessionAgent: () => 'claude-code',
+        sessionProject: () => '/p',
+        project: async (p) => p,
+        now: () => NOW,
+        settle: () => {},
+        ask: (_session, card) => {
+          cards.push(card)
+          return { entryId: 'card', answer: Promise.resolve({ decision: 'confirm' }) }
+        },
+        ceiling: (id) => h.manager.authority(id),
+        source: (botId, projectPath) => {
+          const principalId = principal(botId, projectPath, '')
+          return {
+            principalId,
+            actor: `agent:${principalId}`,
+            botId,
+            projectPath,
+            grant: lookup(botId, projectPath!),
+          }
+        },
+      })
+      const a = await h.manager.create({ ...ROUTINE, permissionMode: 'full-access' })
+      const b = await h.manager.create({ ...ROUTINE, permissionMode: 'full-access' })
+      for (const [bot, routine] of [
+        ['bot-a', a],
+        ['bot-b', b],
+      ] as const) {
+        const result = await tools.call({ sessionId: bot, project: '/p' }, 'update_routine', {
+          routine: routine.id,
+          permissionMode: 'full-access',
+        })
+        expect(result.structuredContent?.done).toBe(true)
+      }
+      expect(cards[0]?.routine.scope.level).toBe('read')
+      expect(cards[0]?.routine.permissionMode).toBeNull()
+      expect(cards[0]?.routine.authority).toMatchObject({
+        botId: 'bot-a',
+        grant: 'read',
+        requested: 'full',
+        effective: 'read',
+      })
+      expect(cards[1]?.routine.authority?.effective).toBe('full')
+      await file.flush()
+      const restored = setup({ file: routinesFile(dir, () => {}), lookupGrant: lookup })
+      await restored.manager.load()
+      const list = await restored.manager.list()
+      const first = list.routines.find((r) => r.id === a.id)!
+      expect(first.agentId).toBe(b.agentId)
+      expect(first.scope.level).toBe('read')
+      expect(first.permissionMode).toBeNull()
+      expect(first.authorization?.map((r) => r.actor)).toEqual([
+        'user',
+        cards[0]?.routine.authority?.actor,
+      ])
+      expect(cards[0]?.routine.authority?.principalId).not.toBe(
+        cards[1]?.routine.authority?.principalId,
+      )
+      await restored.manager.runNow(a.id)
+      await settle()
+      expect(restored.createdRuns[0]?.scope.level).toBe('read')
+      expect(restored.manager.authority(a.id)).toBe('read')
+      grants.delete('bot-a')
+      expect(restored.manager.authority(a.id)).toBe('manual')
+      expect(restored.manager.authority(b.id)).toBe('full')
+      await restored.manager.update(a.id, { permissionMode: 'full-access' })
+      expect(restored.manager.authority(a.id)).toBe('full')
+      const revision = first.authorization!.length
+      expect(restored.manager.authority(a.id, revision)).toBe('manual')
+      await restored.manager.runNow(b.id)
+      await settle()
+      expect(restored.createdRuns[1]?.routine.projectGrantFull).toBe(true)
+      expect(restored.createdRuns[1]?.permissionMode).toBeUndefined()
+      expect(restored.createdRuns[1]?.readRoots).toBeUndefined()
+      await restored.manager.delete(b.id)
+      expect(restored.manager.authority(b.id)).toBe('manual')
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

@@ -1,5 +1,16 @@
 // The routines: their JSON file, the runs they record, and the lifecycle of each run.
 
+import {
+  clampDraft,
+  currentLevel,
+  principal,
+  requestedLevel,
+  stricter,
+  type ConfirmedWriter,
+  type LookupGrant,
+  type SourceGrant,
+} from './authority'
+import type { RoutineAttribution, RoutineLevel } from '@shared/routines'
 import { randomBytes } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
@@ -130,6 +141,7 @@ export interface RoutineBotBridge {
 }
 
 export interface RoutinesDeps {
+  lookupGrant?: LookupGrant
   userDataPath: string
   file: JsonFile<RoutinesFile>
   threads: ThreadStore | null
@@ -178,6 +190,7 @@ export class RoutinesManager {
   private readonly reading = new Map<AgentId, Promise<void>>()
   private readonly writes = new Set<Promise<unknown>>()
   private readonly deleting = new Set<string>()
+  private readonly pendingAuthorizationWrites = new Map<string, Routine>()
   private readonly clock: RoutineClock
   private readonly scheduler: RoutineScheduler
   private readonly now: () => number
@@ -380,6 +393,8 @@ export class RoutinesManager {
         if (item.allowSubsessions === true) next.allowSubsessions = true
         else delete next.allowSubsessions
       }
+      // Remote template updates have no locally authenticated author. Keep the audit chain.
+      next.authorizationNeedsReview = true
       this.routines.set(item.id, next)
       this.save()
       if (next.keptRunSessions < existing.keptRunSessions && this.deps.threads) {
@@ -451,7 +466,56 @@ export class RoutinesManager {
     return true
   }
 
-  async create(draft: RoutineDraft): Promise<RoutineView> {
+  authority(id: string, revision?: number): RoutineLevel {
+    const routine = this.routines.get(id)
+    if (
+      !routine ||
+      this.deleting.has(id) ||
+      this.pendingAuthorizationWrites.has(id) ||
+      !this.loaded ||
+      this.problem
+    )
+      return 'manual'
+    if (revision !== undefined && revision !== (routine.authorization?.length ?? 0)) return 'manual'
+    try {
+      return currentLevel(routine, this.deps.lookupGrant)
+    } catch {
+      return 'manual'
+    }
+  }
+
+  private attribute(
+    next: Routine,
+    prior: Routine | null,
+    source: SourceGrant | undefined,
+    resets: boolean,
+  ) {
+    const requested = requestedLevel(next)
+    const user: SourceGrant = {
+      actor: 'user',
+      botId: next.botId ?? null,
+      projectPath: next.projectPath,
+      principalId: principal(next.botId ?? null, next.projectPath, next.id),
+      grant: requested,
+    }
+    if (this.deps.lookupGrant && next.botId && next.projectPath) {
+      user.grant = stricter(user.grant, this.deps.lookupGrant(next.botId, next.projectPath))
+    }
+    const identity = source ?? user
+    let effective = stricter(requested, identity.grant)
+    if (prior && (source || !resets)) {
+      effective =
+        prior.projectPath === next.projectPath
+          ? stricter(effective, currentLevel(prior, this.deps.lookupGrant))
+          : 'manual'
+    }
+    const row: RoutineAttribution = { ...identity, requested, effective, resets: !source && resets }
+    next.authorization = [...(prior?.authorization ?? []), row]
+    if (!source && resets) delete next.authorizationNeedsReview
+    if ((source && effective !== 'full') || effective !== requested) clampDraft(next, effective)
+  }
+
+  async create(draft: RoutineDraft, writer?: ConfirmedWriter): Promise<RoutineView> {
     if (!this.loaded) await this.load()
     const now = this.now()
     const { botId, permissionMode, allowSubsessions, readRoots: draftReadRoots, ...rest } = draft
@@ -473,8 +537,8 @@ export class RoutinesManager {
       updatedAt: now,
       checkedThrough: now,
     }
-    this.routines.set(routine.id, routine)
-    this.save()
+    this.attribute(routine, null, writer?.(routine, 0), true)
+    await this.saveAuthorizedRoutine(routine)
     const view = await this.viewOf(routine)
     this.lastViews.set(routine.id, JSON.stringify(view))
     this.deps.events.changed(view)
@@ -482,7 +546,11 @@ export class RoutinesManager {
     return view
   }
 
-  async update(routineId: string, changes: RoutineChanges): Promise<RoutineView> {
+  async update(
+    routineId: string,
+    changes: RoutineChanges,
+    writer?: ConfirmedWriter,
+  ): Promise<RoutineView> {
     if (!this.loaded) await this.load()
     this.presentOf(routineId)
     const projectPath =
@@ -529,9 +597,14 @@ export class RoutinesManager {
     if (changes.enabled !== undefined) next.enabled = changes.enabled
     // Turning on or changing the schedule never catches up the time it was off or different.
     if (turnedOn || changes.trigger !== undefined) next.checkedThrough = this.now()
+    this.attribute(
+      next,
+      routine,
+      writer?.(next, routine.authorization?.length ?? 0),
+      changes.permissionMode !== undefined || changes.scope !== undefined,
+    )
     next.updatedAt = this.now()
-    this.routines.set(routineId, next)
-    this.save()
+    await this.saveAuthorizedRoutine(next)
     if (changes.timeLimitMinutes !== undefined) {
       // 修改时间限制时立即重设当前正在运行或等待审批中的定时任务超时计时器。
       for (const live of this.runs.values()) {
@@ -1080,8 +1153,38 @@ export class RoutinesManager {
       }
       // Bot-assigned routines stay capped by the Bot's scope sandbox and never bypass it via
       // routine-level permission presets or extra read roots.
-      const effectivePermissionMode = routine.botId ? null : (routine.permissionMode ?? null)
-      const effectiveReadRoots = routine.botId ? [] : (routine.readRoots ?? [])
+      const current = this.presentOf(routine.id)
+      if (
+        current.updatedAt !== routine.updatedAt ||
+        current.authorization !== routine.authorization
+      )
+        throw new Error('Routine changed while starting')
+      let effectivePermissionMode = routine.botId ? null : (routine.permissionMode ?? null)
+      let effectiveReadRoots = routine.botId ? [] : (routine.readRoots ?? [])
+      const limit = this.authority(routine.id)
+      if (this.deps.lookupGrant && (limit === 'manual' || limit !== requestedLevel(routine))) {
+        const bounded = { ...routine, scope: effectiveScope }
+        clampDraft(
+          bounded,
+          stricter(
+            limit,
+            requestedLevel({ scope: effectiveScope, permissionMode: effectivePermissionMode }),
+          ),
+        )
+        effectivePermissionMode = bounded.permissionMode ?? null
+        effectiveScope = bounded.scope
+        effectiveReadRoots = bounded.readRoots ?? []
+      }
+      const history = current.authorization ?? []
+      const lastUserChoice = history.findLastIndex((row) => row.actor === 'user' && row.resets)
+      const projectGrantFull =
+        limit === 'full' &&
+        history.slice(Math.max(0, lastUserChoice)).some((row) => row.actor !== 'user')
+      if (projectGrantFull) {
+        effectivePermissionMode = null
+        effectiveReadRoots = []
+        if (!routine.botId) effectiveScope = { level: 'commands', web: false }
+      }
       summary = await this.deps.sessions.createRun({
         agentId: effectiveAgent,
         projectPath: folder,
@@ -1089,6 +1192,10 @@ export class RoutinesManager {
         prompt: effectivePrompt,
         routine: {
           routineId: routine.id,
+          ...(projectGrantFull ? { projectGrantFull: true as const } : {}),
+          ...(this.deps.lookupGrant
+            ? { authorizationRevision: current.authorization?.length ?? 0 }
+            : {}),
           runId: live.run.id,
           trigger: live.run.trigger,
           scheduledFor: live.run.scheduledFor,
@@ -1475,6 +1582,16 @@ export class RoutinesManager {
 
   private nameOf(routineId: string): string {
     return this.routines.get(routineId)?.name ?? t('routines.unnamed')
+  }
+
+  private async saveAuthorizedRoutine(routine: Routine): Promise<void> {
+    this.pendingAuthorizationWrites.set(routine.id, routine)
+    this.routines.set(routine.id, routine)
+    this.save()
+    if ((await this.deps.file.flushWritten()) === false)
+      throw new Error('Could not persist Routine authorization.')
+    if (this.pendingAuthorizationWrites.get(routine.id) === routine)
+      this.pendingAuthorizationWrites.delete(routine.id)
   }
 
   private save(): void {

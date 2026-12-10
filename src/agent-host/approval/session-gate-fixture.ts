@@ -16,7 +16,10 @@ import { ApprovalEngine } from './engine'
 export function createSessionGate(
   tmpDir: string,
   coordinator?: DecisionCoordinator,
-  hooks: Pick<SessionManagerDeps, 'botWorkRequestAnswered'> = {},
+  hooks: Pick<
+    SessionManagerDeps,
+    'botWorkRequestAnswered' | 'routineAuthority' | 'routineHeadless'
+  > = {},
 ) {
   let target: SessionTarget | null = null
   const summaries: SessionSummary[] = []

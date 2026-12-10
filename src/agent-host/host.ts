@@ -475,6 +475,7 @@ import {
   resolveExternalMcpSettings,
   type ExternalMcpStatus,
 } from '@shared/external-mcp'
+import { principal, stricter } from './routines/authority'
 import type { RouterCaller } from './mcp-router/router'
 import { installedTerminalApps } from './marketplace/mcp-terminal-apps'
 import {
@@ -1505,8 +1506,32 @@ export class AgentHost {
     })
     this.routineTools = new RoutineTools({
       list: () => this.routines.list(),
-      create: (draft) => this.routines.create(draft),
-      update: (routineId, changes) => this.routines.update(routineId, changes),
+      source: (sessionId, projectPath, proposalId) => {
+        const ref = this.sessions.botRefOf(sessionId)
+        const botId = ref?.botId ?? null
+        const principalId = principal(botId, projectPath, proposalId)
+        let grant: import('@shared/routines').RoutineLevel = 'manual'
+        if (ref && projectPath) {
+          grant = stricter(
+            this.bots.persistentRoutineGrant(ref.botId, projectPath) ?? 'manual',
+            this.bots.userSessionLevel(ref.botId, sessionId, ref, { hostId: null, projectPath }) ??
+              'manual',
+          )
+          const rank = this.sessions.starterRank(sessionId)
+          if (rank === null) grant = 'manual'
+          else
+            grant = stricter(
+              grant,
+              (['read', 'write', 'commands', 'full'] as const)[rank - 1] ?? 'manual',
+            )
+          if (ref.role !== 'work')
+            grant = stricter(grant, this.bots.chatLevel(ref.botId, sessionId) ?? 'manual')
+        }
+        return { principalId, actor: `agent:${principalId}`, botId, projectPath, grant }
+      },
+      ceiling: (id, revision) => this.routines.authority(id, revision),
+      create: (draft, writer) => this.routines.create(draft, writer),
+      update: (routineId, changes, writer) => this.routines.update(routineId, changes, writer),
       delete: (routineId) => this.routines.delete(routineId),
       runNow: (routineId) => this.routines.runNow(routineId),
       agents: () => this.agents.statuses(),
@@ -2600,6 +2625,8 @@ export class AgentHost {
       },
     })
     this.sessions = new SessionManager({
+      routineHeadless: options.isDesktopApp !== true && options.hasMainBrowser !== true,
+      routineAuthority: (id, revision) => this.routines?.authority(id, revision ?? -1) ?? 'manual',
       platform,
       appVersion: options.appVersion,
       approvalHostId: createHash('sha256')
@@ -3250,6 +3277,7 @@ export class AgentHost {
       else if (isDiskFullError(outcome.error)) this.sessions.reportDiskFull(outcome.file)
     })
     this.routines = new RoutinesManager({
+      lookupGrant: (botId, project) => this.bots.persistentRoutineGrant(botId, project) ?? 'manual',
       userDataPath: options.userDataPath,
       file: routinesFile(options.userDataPath, log),
       threads: this.threads,

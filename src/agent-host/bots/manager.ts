@@ -4777,9 +4777,7 @@ export class BotManager {
   }
 
   /** 按权限 requestId 查询是否已有因槽位暂满而暂存的用户审批答案。 */
-  private findHeldAnswerByRequestId(
-    requestId: string,
-  ): {
+  private findHeldAnswerByRequestId(requestId: string): {
     requestId: string
     answer: BotWorkPermissionAnswer
     actor: 'user' | 'bot' | 'relay'
@@ -8053,6 +8051,18 @@ export class BotManager {
   senderOf(botId: string): { name: string; avatar: BotAvatar } | null {
     const bot = this.bots.get(botId)
     return bot ? { name: bot.name, avatar: bot.avatar } : null
+  }
+
+  /** The grant that can outlive a Routine author's session. One-time grants stay session-local. */
+  persistentRoutineGrant(botId: string, projectPath: string): BotGrantLevel | null {
+    const bot = this.bots.get(botId)
+    if (!bot || bot.paused) return null
+    return grantLevelForTarget(
+      bot.grants,
+      [],
+      { hostId: null, path: projectPath, source: 'project' },
+      this.deps.platform,
+    )
   }
 
   /**
