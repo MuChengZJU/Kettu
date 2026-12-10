@@ -28,6 +28,7 @@ import {
   type SessionUpdate,
   type Stream,
 } from '@agentclientprotocol/sdk/unstable'
+import { ANTIGRAVITY_PROMPT_WIRE_BYTES } from '@shared/attachments'
 import type { ContextBreakdown, ContextEstimates } from '@shared/context'
 import type { Platform } from '@shared/platform'
 import {
@@ -1565,8 +1566,12 @@ export class AcpConnection implements AgentConnection {
   /** Records traffic, and drops update variants the SDK's schema would reject noisily. */
   private tap(stream: Stream): Stream {
     const hooks = this.hooks
+    let inbound: TransformStreamDefaultController<AnyMessage> | null = null
     const readable = stream.readable.pipeThrough(
       new TransformStream<AnyMessage, AnyMessage>({
+        start: (controller) => {
+          inbound = controller
+        },
         transform: (message, controller) => {
           hooks.traffic('in', message)
           const variant = unknownVariant(message)
@@ -1585,6 +1590,17 @@ export class AcpConnection implements AgentConnection {
     const writer = stream.writable.getWriter()
     const writable = new WritableStream<AnyMessage>({
       write: (message) => {
+        if (this.isAntigravityOversizedPromptFrame(message)) {
+          inbound?.enqueue({
+            jsonrpc: '2.0',
+            id: message.id,
+            error: {
+              code: -32602,
+              message: t('session.promptTooLarge'),
+            },
+          })
+          return
+        }
         hooks.traffic('out', message)
         if (this.signIn && 'method' in message && message.method === methods.agent.authenticate) {
           if ('id' in message) this.signInRequests.set(String(message.id), this.signIn)
@@ -1595,6 +1611,18 @@ export class AcpConnection implements AgentConnection {
       abort: (reason) => writer.abort(reason),
     })
     return { readable, writable }
+  }
+
+  private isAntigravityOversizedPromptFrame(
+    message: AnyMessage,
+  ): message is AnyMessage & { id: string | number; method: string } {
+    if (!this.hooks.agentId || harnessOf(this.hooks.agentId) !== 'antigravity') return false
+    if (!('id' in message) || message.id === null || message.id === undefined) return false
+    if (!('method' in message)) return false
+    if (message.method !== methods.agent.session.prompt && message.method !== '_session/steering') {
+      return false
+    }
+    return Buffer.byteLength(`${JSON.stringify(message)}\n`, 'utf8') > ANTIGRAVITY_PROMPT_WIRE_BYTES
   }
 
   private allowWithoutAsking(sessionId: string, options: SessionOptions): void {

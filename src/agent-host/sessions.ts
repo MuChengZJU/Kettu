@@ -25,9 +25,10 @@ import { deriveSwarmBadgeSummary } from '@shared/swarm'
 import { createHash, randomUUID } from 'node:crypto'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { realpathSync } from 'node:fs'
-import { mkdir, realpath, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   ALREADY_ANSWERED,
   REMOVED_WHILE_STARTING,
@@ -82,7 +83,12 @@ import {
 import { resolveBotMcpToolTarget } from '@shared/bot-mcp-grants'
 import { resolveHarnessCapabilities } from '@shared/harness-capabilities'
 import { LOCALES } from '@shared/locale'
-import { PROMPT_BYTES, promptShare } from '@shared/attachments'
+import {
+  ANTIGRAVITY_PROMPT_WIRE_BYTES,
+  ANTIGRAVITY_RPC_ENVELOPE_BYTES,
+  PROMPT_BYTES,
+  promptShare,
+} from '@shared/attachments'
 import {
   classifyProtectedPath,
   extractProtectedEpermFromTurn,
@@ -387,9 +393,11 @@ import {
   blockBytes,
   embedFile,
   linkBlock,
+  linkedAttachmentNotice,
   pastedTextBlock,
   resolvePath,
   sendAttachment,
+  serializedPromptBlockBytes,
   toArrayBuffer,
   type AttachmentRecord,
   type Attachments,
@@ -20055,6 +20063,49 @@ export class SessionManager {
     }
   }
 
+  private fallbackSentDir: Promise<string> | null = null
+
+  private async ensureFallbackSentDir(): Promise<string> {
+    if (!this.fallbackSentDir) {
+      const created = mkdtemp(path.join(os.tmpdir(), 'kettu-sent-')).catch((error) => {
+        if (this.fallbackSentDir === created) this.fallbackSentDir = null
+        throw error
+      })
+      this.fallbackSentDir = created
+    }
+    return this.fallbackSentDir
+  }
+
+  private async writeSentBytes(
+    live: Live,
+    data: Uint8Array,
+    mimeType: string,
+    name?: string,
+  ): Promise<string> {
+    if (this.deps.attachments) return this.deps.attachments.sentBytes(data, mimeType, name)
+    const root = await this.ensureFallbackSentDir()
+    const dir = path.join(root, live.id)
+    const hash = createHash('sha256').update(data).digest('hex')
+    const ext =
+      name && /^\.[a-z0-9]{1,16}$/.test(path.extname(name).toLowerCase())
+        ? path.extname(name).toLowerCase()
+        : mimeType === 'image/png'
+          ? '.png'
+          : mimeType === 'image/jpeg'
+            ? '.jpg'
+            : mimeType === 'image/webp'
+              ? '.webp'
+              : mimeType === 'image/gif'
+                ? '.gif'
+                : mimeType.startsWith('text/')
+                  ? '.txt'
+                  : ''
+    const file = path.join(dir, `${hash}${ext}`)
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    await writeFile(file, data, { mode: 0o600 })
+    return pathToFileURL(file).href
+  }
+
   /**
    * What goes to the agent for this content, how the thread shows it once sent, and the bytes
    * the thread store keeps for it. Each attachment goes as the agent's prompt capabilities allow.
@@ -20062,6 +20113,7 @@ export class SessionManager {
   private async resolveAttachments(
     live: Live,
     content: readonly UserContent[],
+    options?: { extraWireBytes?: number },
   ): Promise<{
     wire: PromptBlock[]
     shown: UserContent[]
@@ -20072,11 +20124,61 @@ export class SessionManager {
   }> {
     const store = this.deps.attachments
     const prompt = this.deps.agents.status(live.record.agentId).capabilities.prompt
+    const isAntigravity = harnessOf(live.record.agentId) === 'antigravity'
+    const wireBudget = isAntigravity
+      ? ANTIGRAVITY_PROMPT_WIRE_BYTES - ANTIGRAVITY_RPC_ENVELOPE_BYTES
+      : undefined
+    const LINK_RESERVE_BYTES = 512
     const wire: PromptBlock[] = []
     const shown: UserContent[] = []
     const written: UserContent[] = []
     const blobs: StoredBlob[] = []
     const ids: string[] = []
+
+    const toolSkills = this.deps.toolSkills?.(live.record)
+    let skillNoticeBlock: PromptBlock | null = null
+    if (toolSkills && toolSkills.length > 0) {
+      const promptText = content
+        .filter((item): item is Extract<UserContent, { type: 'text' }> => item.type === 'text')
+        .map((item) => item.command?.sent ?? item.text)
+        .join('\n')
+      const matched = mentionedSkills(
+        promptText,
+        toolSkills.map((skill) => skill.name),
+      )
+      if (matched.length > 0) skillNoticeBlock = { type: 'text', text: skillNotice(matched) }
+    }
+
+    const isBudgetedAttachment = (item: UserContent): boolean =>
+      item.type === 'ref' && (item.ref.kind === 'attachment' || item.ref.kind === 'image')
+
+    let remainingAttachments = content.filter(isBudgetedAttachment).length
+    let fixedNonAttachmentBytes = options?.extraWireBytes ?? 0
+    if (wireBudget !== undefined) {
+      for (const item of content) {
+        if (!isBudgetedAttachment(item)) {
+          for (const block of promptBlocks([item])) {
+            fixedNonAttachmentBytes += serializedPromptBlockBytes(block)
+          }
+        }
+      }
+      if (skillNoticeBlock) {
+        fixedNonAttachmentBytes += serializedPromptBlockBytes(skillNoticeBlock)
+      }
+    }
+    let attachmentWireBytes = 0
+    const nextInlineBudget = (): number | undefined => {
+      remainingAttachments = Math.max(0, remainingAttachments - 1)
+      if (wireBudget === undefined) return undefined
+      return Math.max(
+        0,
+        wireBudget -
+          fixedNonAttachmentBytes -
+          attachmentWireBytes -
+          remainingAttachments * LINK_RESERVE_BYTES,
+      )
+    }
+
     // A pasted text sent as text follows the message's text after a blank line.
     const attach = (block: PromptBlock) => {
       const last = wire.at(-1)
@@ -20089,13 +20191,72 @@ export class SessionManager {
     for (const item of content) {
       if (item.type === 'ref' && item.ref.kind === 'image' && 'blob' in item.ref) {
         // An image the thread store keeps, as a message of a session that came back from it.
+        const maxInlineBytes = nextInlineBudget()
         const { blob, mimeType } = item.ref
         const stored = await this.storedBlob(live.id, blob).catch(() => null)
         if (!stored) throw notFound(t('session.attachmentGone', { name: mimeType }))
         const data = Buffer.from(stored.data).toString('base64')
-        wire.push({ type: 'image', mimeType: stored.mime, data })
+        const candidate: PromptBlock = { type: 'image', mimeType: stored.mime, data }
+        if (
+          maxInlineBytes !== undefined &&
+          serializedPromptBlockBytes(candidate) > maxInlineBytes
+        ) {
+          const name = `image.${stored.mime.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'bin'}`
+          const uri = await this.writeSentBytes(live, stored.data, stored.mime, name)
+          const link = linkBlock(uri, name, stored.mime, stored.data.byteLength)
+          const notice: PromptBlock = {
+            type: 'text',
+            text: linkedAttachmentNotice({
+              name,
+              uri,
+              mimeType: stored.mime,
+              size: stored.data.byteLength,
+            }),
+          }
+          wire.push(link, notice)
+          attachmentWireBytes +=
+            serializedPromptBlockBytes(link) + serializedPromptBlockBytes(notice)
+        } else {
+          wire.push(candidate)
+          if (wireBudget !== undefined) attachmentWireBytes += serializedPromptBlockBytes(candidate)
+        }
         shown.push(item)
         written.push({ type: 'ref', ref: { kind: 'image', mimeType, data } })
+        continue
+      }
+      if (item.type === 'ref' && item.ref.kind === 'image' && 'data' in item.ref) {
+        const maxInlineBytes = nextInlineBudget()
+        written.push(item)
+        const candidate: PromptBlock = {
+          type: 'image',
+          mimeType: item.ref.mimeType,
+          data: item.ref.data,
+        }
+        if (
+          maxInlineBytes !== undefined &&
+          serializedPromptBlockBytes(candidate) > maxInlineBytes
+        ) {
+          const raw = Buffer.from(item.ref.data, 'base64')
+          const name = `image.${item.ref.mimeType.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'bin'}`
+          const uri = await this.writeSentBytes(live, raw, item.ref.mimeType, name)
+          const link = linkBlock(uri, name, item.ref.mimeType, raw.byteLength)
+          const notice: PromptBlock = {
+            type: 'text',
+            text: linkedAttachmentNotice({
+              name,
+              uri,
+              mimeType: item.ref.mimeType,
+              size: raw.byteLength,
+            }),
+          }
+          wire.push(link, notice)
+          attachmentWireBytes +=
+            serializedPromptBlockBytes(link) + serializedPromptBlockBytes(notice)
+        } else {
+          wire.push(candidate)
+          if (wireBudget !== undefined) attachmentWireBytes += serializedPromptBlockBytes(candidate)
+        }
+        shown.push(item)
         continue
       }
       written.push(item)
@@ -20104,10 +20265,26 @@ export class SessionManager {
         shown.push(item)
         continue
       }
+      const maxInlineBytes = nextInlineBudget()
       if (item.ref.attachment.sent) {
         // Sent before, as when the agent asked to sign in: again from what the thread keeps.
-        attach(await this.resend(live, item.ref.attachment))
-        shown.push(item)
+        const resent = await this.resend(live, item.ref.attachment, maxInlineBytes, isAntigravity)
+        attach(resent.block)
+        if (wireBudget !== undefined) {
+          attachmentWireBytes += serializedPromptBlockBytes(resent.block)
+        }
+        if (resent.notice) {
+          const noticeBlock: PromptBlock = { type: 'text', text: resent.notice }
+          wire.push(noticeBlock)
+          if (wireBudget !== undefined) {
+            attachmentWireBytes += serializedPromptBlockBytes(noticeBlock)
+          }
+        }
+        shown.push(
+          resent.updatedAttachment
+            ? { type: 'ref', ref: { kind: 'attachment', attachment: resent.updatedAttachment } }
+            : item,
+        )
         continue
       }
       if (!store) throw invalidParams(t('session.noAttachments'))
@@ -20115,6 +20292,7 @@ export class SessionManager {
       if (live.record.bot?.role === 'main') await this.keepInBotSpace(live.id, store, record)
       const fileAccess = this.deps.fileAccess
       const sent = await sendAttachment(store, record, prompt, {
+        ...(isAntigravity ? { maxInlineBytes, linkNotice: true } : {}),
         ...(this.deps.platform === 'darwin' && fileAccess?.isDesktopApp
           ? {
               copyProtectedPath: async (realPath: string, sentDir: string) => {
@@ -20131,23 +20309,22 @@ export class SessionManager {
       ids.push(record.id)
       if (sent.blob) blobs.push(sent.blob)
       attach(sent.block)
+      if (wireBudget !== undefined) {
+        attachmentWireBytes += serializedPromptBlockBytes(sent.block)
+      }
+      if (sent.notice) {
+        const noticeBlock: PromptBlock = { type: 'text', text: sent.notice }
+        wire.push(noticeBlock)
+        if (wireBudget !== undefined) {
+          attachmentWireBytes += serializedPromptBlockBytes(noticeBlock)
+        }
+      }
       shown.push({
         type: 'ref',
         ref: { kind: 'attachment', attachment: { ...store.view(record.id), ...sent.changes } },
       })
     }
-    const toolSkills = this.deps.toolSkills?.(live.record)
-    if (toolSkills && toolSkills.length > 0) {
-      const promptText = content
-        .filter((item): item is Extract<UserContent, { type: 'text' }> => item.type === 'text')
-        .map((item) => item.command?.sent ?? item.text)
-        .join('\n')
-      const matched = mentionedSkills(
-        promptText,
-        toolSkills.map((skill) => skill.name),
-      )
-      if (matched.length > 0) wire.push({ type: 'text', text: skillNotice(matched) })
-    }
+    if (skillNoticeBlock) wire.push(skillNoticeBlock)
     // A text file is read again as it goes, so it may have grown since the prompt was counted.
     if (wire.reduce((sum, block) => sum + blockBytes(block), 0) > PROMPT_BYTES) {
       throw invalidParams(t('session.promptTooLarge'))
@@ -20155,28 +20332,102 @@ export class SessionManager {
     return { wire, shown, written, blobs, ids }
   }
 
-  private async resend(live: Live, attachment: Attachment): Promise<PromptBlock> {
+  private async resend(
+    live: Live,
+    attachment: Attachment,
+    maxInlineBytes?: number,
+    linkNotice?: boolean,
+  ): Promise<{ block: PromptBlock; notice?: string; updatedAttachment?: Attachment }> {
     const { uri, name, mimeType, size } = attachment
-    // 此前以文件链接发送的附件（含超大文本）重发时保持链接形式，避免重新内联导致超限。
-    if (attachment.sent === 'linked' && uri) return linkBlock(uri, name, mimeType, size)
+    const downgradeToLink = async (
+      data: Uint8Array | null,
+      fallbackUri: string | null,
+      type: string | null,
+      byteSize: number | null,
+    ): Promise<{ block: PromptBlock; notice?: string; updatedAttachment: Attachment }> => {
+      let resolvedUri: string | null = null
+      if (fallbackUri) {
+        try {
+          await resolvePath(fileURLToPath(fallbackUri), 'file', name)
+          resolvedUri = fallbackUri
+        } catch {
+          resolvedUri = null
+        }
+      }
+      if (!resolvedUri) {
+        if (!data) throw notFound(t('session.attachmentGone', { name }))
+        resolvedUri = await this.writeSentBytes(
+          live,
+          data,
+          type ?? 'application/octet-stream',
+          name,
+        )
+      }
+      const notice = linkNotice
+        ? linkedAttachmentNotice({ name, uri: resolvedUri, mimeType: type, size: byteSize })
+        : undefined
+      return {
+        block: linkBlock(resolvedUri, name, type, byteSize),
+        ...(notice ? { notice } : {}),
+        updatedAttachment: { ...attachment, uri: resolvedUri, sent: 'linked', size: byteSize },
+      }
+    }
+
+    if (attachment.sent === 'linked' && uri) return { block: linkBlock(uri, name, mimeType, size) }
     if (attachment.type === 'text') {
       const stored = attachment.blob
         ? await this.storedBlob(live.id, attachment.blob).catch(() => null)
         : null
       if (!stored) throw notFound(t('session.attachmentGone', { name }))
       const text = Buffer.from(stored.data).toString('utf8')
-      return pastedTextBlock(text, attachment.sent === 'embedded' ? uri : null, stored.mime)
+      const candidate = pastedTextBlock(
+        text,
+        attachment.sent === 'embedded' ? uri : null,
+        stored.mime,
+      )
+      if (maxInlineBytes !== undefined && serializedPromptBlockBytes(candidate) > maxInlineBytes) {
+        return downgradeToLink(stored.data, uri, stored.mime, stored.data.byteLength)
+      }
+      return { block: candidate }
     }
     if (attachment.sent === 'embedded' && uri) {
       const prompt = this.deps.agents.status(live.record.agentId).capabilities.prompt
       const resolved = await resolvePath(fileURLToPath(uri), 'file', name)
-      return (await embedFile(resolved.real, uri, name, mimeType, prompt, resolved.size)).block
+      const embedded = await embedFile(
+        resolved.real,
+        uri,
+        name,
+        mimeType,
+        prompt,
+        resolved.size,
+        maxInlineBytes !== undefined ? { maxInlineBytes } : undefined,
+      )
+      if (embedded.downgraded) {
+        const notice = linkNotice
+          ? linkedAttachmentNotice({ name, uri, mimeType, size: embedded.size })
+          : undefined
+        return {
+          block: embedded.block,
+          ...(notice ? { notice } : {}),
+          updatedAttachment: { ...attachment, uri, sent: 'linked', size: embedded.size },
+        }
+      }
+      return { block: embedded.block }
     }
     const hash = attachment.blob
     const stored = hash ? await this.storedBlob(live.id, hash).catch(() => null) : null
     if (attachment.sent === 'image' && stored) {
       const data = Buffer.from(stored.data).toString('base64')
-      return { type: 'image', mimeType: stored.mime, data, ...(uri ? { uri } : {}) }
+      const candidate: PromptBlock = {
+        type: 'image',
+        mimeType: stored.mime,
+        data,
+        ...(uri ? { uri } : {}),
+      }
+      if (maxInlineBytes !== undefined && serializedPromptBlockBytes(candidate) > maxInlineBytes) {
+        return downgradeToLink(stored.data, uri, stored.mime, stored.data.byteLength)
+      }
+      return { block: candidate }
     }
     throw notFound(t('session.attachmentGone', { name }))
   }
@@ -22317,7 +22568,53 @@ export class SessionManager {
       }
       if (turn.ended) return
       try {
-        const resolved = await this.resolveAttachments(live, turn.content)
+        const isAntigravity = harnessOf(live.record.agentId) === 'antigravity'
+        const agyBudget = ANTIGRAVITY_PROMPT_WIRE_BYTES - ANTIGRAVITY_RPC_ENVELOPE_BYTES
+        const opening = turn.entryId ? live.thread.byId[turn.entryId] : undefined
+        const quotedBlock: PromptBlock | null =
+          opening?.kind === 'user' && opening.channel?.quoted
+            ? { type: 'text', text: quotedDataBlock(opening.channel.quoted) }
+            : null
+        const slash = opensWithCommand(promptBlocks(turn.content))
+        const ahead = slash ? null : await this.aheadText(live, connection)
+        if (turn.ended) return
+        const botContext =
+          !ahead && !slash && this.dirtyBotContextSessions.has(live.id)
+            ? await this.botMainContextFor(live.id, live.record)
+            : null
+        if (turn.ended) return
+        const isUserMessage =
+          opening?.kind === 'user' &&
+          !opening.approval &&
+          !opening.kettu &&
+          !opening.from &&
+          !turn.interSession &&
+          turn.autoCompact === undefined
+        const mentionHandles = slash
+          ? null
+          : this.mentionedBotHandlesFor(live, turn.content, isUserMessage)
+        const botMentionGuidance = mentionHandles
+          ? await this.botMentionGuidanceFor(live, mentionHandles)
+          : null
+        if (turn.ended) return
+        let extraWireBytes = 0
+        if (isAntigravity) {
+          if (ahead)
+            extraWireBytes += serializedPromptBlockBytes({ type: 'text', text: `${ahead}\n\n` })
+          else if (botContext) {
+            extraWireBytes += serializedPromptBlockBytes({
+              type: 'text',
+              text: `${botContext}\n\n`,
+            })
+          }
+          if (botMentionGuidance)
+            extraWireBytes += serializedPromptBlockBytes({
+              type: 'text',
+              text: botMentionGuidance + '\n\n',
+            })
+          if (quotedBlock) extraWireBytes += serializedPromptBlockBytes(quotedBlock)
+        }
+        const resolved = await this.resolveAttachments(live, turn.content, { extraWireBytes })
         if (turn.ended) return
         if (attempt === 0) {
           // A message given back goes to a composer, which sends an image with its bytes.
@@ -22332,28 +22629,44 @@ export class SessionManager {
           }
         }
         const carry = live.record.carry
-        const carried = carry
+        let carried = carry
           ? await this.withCarried(live, connection, carry, resolved.wire, turn.entryId)
           : resolved.wire
-        // A slash command must open the prompt to be one, so what goes ahead waits for the next.
-        const slash = opensWithCommand(resolved.wire)
-        const ahead = slash ? null : await this.aheadText(live, connection)
-        if (turn.ended) return
-        const opening = turn.entryId ? live.thread.byId[turn.entryId] : undefined
-        const isUserMessage =
-          opening?.kind === 'user' &&
-          !opening.approval &&
-          !opening.kettu &&
-          !opening.from &&
-          !turn.interSession &&
-          turn.autoCompact === undefined
-        const mentionHandles = slash
-          ? null
-          : this.mentionedBotHandlesFor(live, resolved.shown, isUserMessage)
-        const botMentionGuidance = mentionHandles
-          ? await this.botMentionGuidanceFor(live, mentionHandles)
-          : null
-        if (turn.ended) return
+        if (isAntigravity && carry && carried !== resolved.wire) {
+          const carriedTotal =
+            extraWireBytes +
+            carried.reduce((sum, block) => sum + serializedPromptBlockBytes(block), 0)
+          if (carriedTotal > agyBudget) {
+            const carriedPrefixCount = carried.length - resolved.wire.length
+            if (carriedPrefixCount > 0) {
+              const carriedText = carried
+                .slice(0, carriedPrefixCount)
+                .map((block) => (block.type === 'text' ? block.text : ''))
+                .filter(Boolean)
+                .join('\n\n')
+              if (carriedText) {
+                const raw = Buffer.from(carriedText, 'utf8')
+                const uri = await this.writeSentBytes(
+                  live,
+                  raw,
+                  'text/markdown',
+                  'carried-context.md',
+                )
+                const link = linkBlock(uri, 'carried-context.md', 'text/markdown', raw.byteLength)
+                const notice: PromptBlock = {
+                  type: 'text',
+                  text: linkedAttachmentNotice({
+                    name: 'carried-context.md',
+                    uri,
+                    mimeType: 'text/markdown',
+                    size: raw.byteLength,
+                  }),
+                }
+                carried = [link, notice, ...resolved.wire]
+              }
+            }
+          }
+        }
         let wire = carried
         if (ahead) {
           live.record.memorySentTo = live.record.acpSessionId
@@ -22374,7 +22687,6 @@ export class SessionManager {
           wire = [{ type: 'text', text: `${preamble}\n\n` }, ...carried]
         } else {
           if (!slash && this.dirtyBotContextSessions.has(live.id)) {
-            const botContext = await this.botMainContextFor(live.id, live.record)
             if (turn.ended) return
             this.dirtyBotContextSessions.delete(live.id)
             if (botContext) {
@@ -22386,7 +22698,14 @@ export class SessionManager {
           }
         }
         const attached =
-          attempt === 0 ? await this.pluginAttachments(live, turn, resolved.wire) : []
+          attempt === 0
+            ? await this.pluginAttachments(
+                live,
+                turn,
+                resolved.wire,
+                quotedBlock ? [...wire, quotedBlock] : wire,
+              )
+            : []
         if (turn.ended) return
         if (attached.length > 0) wire = [...wire, ...attached]
         // Someone else's message the owner replied to in a chat channel goes as data after theirs.
@@ -22565,6 +22884,7 @@ export class SessionManager {
     live: Live,
     turn: Turn,
     wire: readonly PromptBlock[],
+    fullWire: readonly PromptBlock[] = wire,
   ): Promise<PromptBlock[]> {
     const plugins = this.deps.plugins
     const entry = turn.entryId ? live.thread.byId[turn.entryId] : undefined
@@ -22593,13 +22913,18 @@ export class SessionManager {
     const given = [...chosen, ...hooks]
     if (given.length === 0 || turn.ended) return []
     // What the message already holds counts toward the prompt's limit; what does not fit is left out.
-    let bytes = wire.reduce((sum, block) => sum + blockBytes(block), 0)
+    const isAntigravity = harnessOf(live.record.agentId) === 'antigravity'
+    const limitBytes = isAntigravity
+      ? ANTIGRAVITY_PROMPT_WIRE_BYTES - ANTIGRAVITY_RPC_ENVELOPE_BYTES
+      : PROMPT_BYTES
+    const measure = isAntigravity ? serializedPromptBlockBytes : blockBytes
+    let bytes = fullWire.reduce((sum, block) => sum + measure(block), 0)
     const blocks: PromptBlock[] = []
     const kept: PluginAttachment[] = []
     for (const item of given) {
       const block: PromptBlock = { type: 'text', text: attachmentText(item) }
-      bytes += blockBytes(block)
-      if (bytes > PROMPT_BYTES) break
+      bytes += measure(block)
+      if (bytes > limitBytes) break
       blocks.push(block)
       kept.push(item)
     }
@@ -32816,6 +33141,11 @@ export class SessionManager {
    * first message not sent yet waits in its queue. No checkpoint follows.
    */
   shutdown(): void {
+    if (this.fallbackSentDir) {
+      const pendingDir = this.fallbackSentDir
+      this.fallbackSentDir = null
+      void pendingDir.then((dir) => rm(dir, { recursive: true, force: true })).catch(() => {})
+    }
     this.syncRunningSnapshot({ gracefulShutdown: true })
     this.stopRunningHeartbeat()
     this.stopped = true
