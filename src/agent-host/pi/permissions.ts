@@ -3,8 +3,16 @@
 
 import { realpath } from 'node:fs/promises'
 import path from 'node:path'
+import type { AgentId } from '@shared/agents'
+import type { SessionOrigin } from '@shared/approval'
 import type { Platform } from '@shared/platform'
 import type { PendingPermission, ToolEntry, ToolKind } from '@shared/thread'
+import {
+  buildApprovalFacts,
+  realpathWithMissingTail,
+  type ApprovalEffectKind,
+  type ApprovalFacts,
+} from '../approval/facts'
 import type { Shell } from '../command-safety'
 import { t } from '../i18n'
 import { resolvePiPath, toolFacts, writesFile } from './mapper'
@@ -43,32 +51,6 @@ function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
-}
-
-/**
- * Resolves symlinks for `target`, falling back to the nearest existing ancestor when `target` does
- * not exist yet (for example a new file created by `write`). Returns `null` on symlink loops or
- * other unresolvable filesystem errors so callers fail closed.
- */
-async function realpathWithMissingTail(target: string, platform: Platform): Promise<string | null> {
-  const pathApi = platform === 'win32' ? path.win32 : path.posix
-  const tail: string[] = []
-  let current = pathApi.resolve(target)
-  // Guard against malformed or cyclic parent chains.
-  for (let depth = 0; depth < 256; depth++) {
-    try {
-      const resolved = await realpath(current)
-      return tail.length > 0 ? pathApi.join(resolved, ...tail.reverse()) : resolved
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') return null
-      const parent = pathApi.dirname(current)
-      if (parent === current) return null
-      tail.push(pathApi.basename(current))
-      current = parent
-    }
-  }
-  return null
 }
 
 /**
@@ -259,4 +241,76 @@ export async function buildPiPermission(
     locations: [],
     options: permissionOptions,
   }
+}
+
+/** Builds immutable ApprovalFacts directly from the decoded Pi gate payload. */
+export async function buildPiApprovalFacts(params: {
+  payload: PiPermissionGatePayload
+  cwd: string
+  sessionId: string
+  rootSessionId?: string
+  agentId: AgentId
+  origin: SessionOrigin
+  nativePlanForbidden?: boolean
+  platform: Platform
+  homeDir?: string
+  knownMcpServers?: readonly string[]
+}): Promise<ApprovalFacts> {
+  const { payload, cwd, platform, homeDir, knownMcpServers } = params
+  const { toolName, input } = payload
+  let effectKind: ApprovalEffectKind = 'other'
+  const readPaths: string[] = []
+  const writePaths: string[] = []
+  const commands: string[] = []
+
+  let completeness: 'complete' | 'partial' = 'complete'
+  if (FILE_TOOLS.has(toolName)) {
+    const rawPaths = rawFileToolPaths(input)
+    if (rawPaths === null) {
+      completeness = 'partial'
+    } else if (toolName === 'read') {
+      effectKind = 'read'
+      readPaths.push(...rawPaths)
+    } else {
+      effectKind = 'write'
+      writePaths.push(...rawPaths)
+    }
+  } else if (SEARCH_TOOLS.has(toolName)) {
+    effectKind = 'search'
+    const searchPaths = rawSearchToolPaths(input, cwd)
+    if (searchPaths === null) {
+      completeness = 'partial'
+    } else {
+      readPaths.push(...searchPaths)
+    }
+  } else if (SHELL_TOOLS.has(toolName)) {
+    effectKind = 'execute'
+    const cmd = typeof input.command === 'string' ? input.command : ''
+    if (cmd) commands.push(cmd)
+  } else if (toolName.startsWith('mcp__')) {
+    effectKind = 'mcp'
+  }
+
+  return buildApprovalFacts({
+    nativePlanForbidden: params.nativePlanForbidden,
+    harness: 'pi',
+    agentId: params.agentId,
+    sessionId: params.sessionId,
+    rootSessionId: params.rootSessionId ?? params.sessionId,
+    origin: params.origin,
+    isSubagent: payload.parentToolCallId !== null || params.origin === 'subagent',
+    toolCallId: payload.toolCallId || 'pi-gate',
+    rawToolName: toolName,
+    effectKind,
+    cwd,
+    platform,
+    shell: toolName === 'powershell' ? 'powershell' : platform === 'win32' ? 'powershell' : 'posix',
+    homeDir,
+    rawArgs: input,
+    commands,
+    readPaths,
+    writePaths,
+    knownMcpServers,
+    completeness,
+  })
 }

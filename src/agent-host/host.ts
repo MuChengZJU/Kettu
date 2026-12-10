@@ -1,3 +1,6 @@
+import { ApprovalEngine } from './approval/engine'
+import { ApprovalAuditLog } from './approval/audit'
+import { normalizeApprovalSettings, type PersistentApprovalGrant } from '@shared/approval'
 import { randomUUID as mcpId } from 'node:crypto'
 import { githubReferenceOf } from '@shared/git'
 import type {
@@ -1220,12 +1223,24 @@ export class AgentHost {
   private readonly stopStorageWatch: () => void
   private readonly catalog: readonly AgentDefinition[]
 
+  private readonly approvalAudit: ApprovalAuditLog
+  private readonly approvalEngine: ApprovalEngine
+  private persistApprovalQueue: Promise<void> = Promise.resolve()
+
   private constructor(private readonly options: HostOptions) {
     const { platform } = options
     this.settings = options.settings
     setLocale(options.settings.locale)
     this.diagnostics = new Diagnostics({ mirrorTraffic: options.mirrorTraffic ?? false })
     const log = this.diagnostics.log.bind(this.diagnostics)
+    this.approvalAudit = new ApprovalAuditLog({
+      dirPath: path.join(options.userDataPath, 'approval-audit'),
+      onError: (err) => log('warn', `Approval audit log write failed: ${String(err)}`),
+    })
+    this.approvalEngine = new ApprovalEngine({
+      settings: normalizeApprovalSettings(options.settings.approval),
+      audit: this.approvalAudit,
+    })
     this.env = new EnvironmentService({
       platform,
       nodeRuntime: options.nodeRuntime,
@@ -2587,6 +2602,12 @@ export class AgentHost {
     this.sessions = new SessionManager({
       platform,
       appVersion: options.appVersion,
+      approvalHostId: createHash('sha256')
+        .update(JSON.stringify([os.hostname(), options.userDataPath]))
+        .digest('hex'),
+      approvalEngine: this.approvalEngine,
+      approvalAudit: this.approvalAudit,
+      persistApprovalGrant: (grant) => this.persistApprovalGrant(grant),
       agents: this.agents,
       agentProviders: this.agentProviders,
       projects: this.projects,
@@ -4486,9 +4507,26 @@ export class AgentHost {
   }
 
   /** `host:settings`: binary overrides, the proxy and background fetch, applied live. */
+  private persistApprovalGrant(grant: PersistentApprovalGrant): Promise<void> {
+    const run = this.persistApprovalQueue.then(async () => {
+      const snap = await this.settingsCall({ kind: 'append_approval_grant', grant })
+      const committed = normalizeApprovalSettings(snap.file.approval)
+      this.approvalEngine.updateSettings(committed)
+      this.settings = { ...this.settings, approval: committed }
+    })
+    this.persistApprovalQueue = run.catch(() => {})
+    return run
+  }
+
   async updateSettings(next: HostSettings): Promise<void> {
     const previous = this.settings
     const previousHostName = this.localHostName()
+    if (
+      next.approval !== undefined &&
+      JSON.stringify(next.approval) !== JSON.stringify(previous.approval)
+    ) {
+      this.approvalEngine.updateSettings(next.approval)
+    }
     this.settings = next
     if (this.localHostName() !== previousHostName) {
       this.bots.hostNameChanged()

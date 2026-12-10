@@ -74,6 +74,7 @@ import {
   SERVERS_VARIABLE,
 } from './extension'
 import {
+  buildPiApprovalFacts,
   buildPiPermission,
   parsePermissionGatePayload,
   PI_PERMISSION_ALLOW,
@@ -242,6 +243,7 @@ interface PendingGate {
   payload: PiPermissionGatePayload
   details: PiPermissionRequestDetails
   abort: AbortController
+  managed: boolean
   autoAllowed: boolean
 }
 
@@ -1198,7 +1200,7 @@ export class PiConnection implements AgentConnection {
       extra[PERMISSION_GATE_VARIABLE] = '1'
       extra[PERMISSION_NONCE_VARIABLE] = nonce
       extra[PERMISSION_AUTO_ALLOW_VARIABLE] = JSON.stringify(
-        piAutoAllowTools(session.options.mcpServers ?? []),
+        session.options.approvalManaged ? [] : piAutoAllowTools(session.options.mcpServers ?? []),
       )
       extra[SCOPE_VARIABLE] = '1'
       extra[NAVIGATE_VARIABLE] = '1'
@@ -1219,7 +1221,7 @@ export class PiConnection implements AgentConnection {
           extra[PERMISSION_GATE_VARIABLE] = '1'
           extra[PERMISSION_NONCE_VARIABLE] = nonce
           extra[PERMISSION_AUTO_ALLOW_VARIABLE] = JSON.stringify(
-            piAutoAllowTools(session.options.mcpServers ?? []),
+            session.options.approvalManaged ? [] : piAutoAllowTools(session.options.mcpServers ?? []),
           )
         }
         if (session.options.projectTrusted === true) {
@@ -2109,7 +2111,9 @@ export class PiConnection implements AgentConnection {
       proc.rpc.answer(request.id, { confirmed: false })
       return
     }
-    if (session.mode === 'full-access') {
+    const managed = session.options.approvalManaged === true || target.isApprovalEnabled?.() === true
+    const initialMode = session.mode
+    if (!managed && initialMode === 'full-access') {
       proc.rpc.answer(request.id, { confirmed: true })
       return
     }
@@ -2134,15 +2138,15 @@ export class PiConnection implements AgentConnection {
         withdrawn = true
       } else {
         const decision = evaluatePiPermission(payload, permission, {
-          mode: session.mode,
+          mode: managed ? 'default' : session.mode,
           cwd: session.cwd,
           enforced: session.options.enforcePermissions === true,
-          grants: session.grants,
+          grants: managed ? undefined : session.grants,
           additionalDirectories: session.options.additionalDirectories,
           platform: this.platform,
           homeDir,
         })
-        if (decision.action === 'allow') {
+        if (!managed && decision.action === 'allow') {
           if (!dialogEntry.answered) {
             dialogEntry.answered = true
             proc.rpc.answer(request.id, { confirmed: true })
@@ -2156,8 +2160,8 @@ export class PiConnection implements AgentConnection {
           }
           return
         }
-        decisionSessionGrant = decision.sessionGrant
-        const options = optionsWithPiSessionGrant(permission.options, decision.sessionGrant)
+        decisionSessionGrant = !managed && decision.action === 'ask' ? decision.sessionGrant : null
+        const options = optionsWithPiSessionGrant(permission.options, decisionSessionGrant)
         const toolCallId = payload.toolCallId || `pi-gate-${request.id}`
         const toolEntryId = `t:${toolCallId}`
         const existing = target.context().thread.byId[toolEntryId]
@@ -2211,7 +2215,18 @@ export class PiConnection implements AgentConnection {
                 ],
                 effects: [],
               }
-        pendingGate = { payload, details: permission, abort, autoAllowed: false }
+        const meta = target.approvalMeta?.()
+        const facts = managed ? await buildPiApprovalFacts({
+          payload, cwd: session.cwd, sessionId: session.id, rootSessionId: meta?.rootSessionId,
+          agentId: meta?.agentId ?? 'pi', origin: meta?.origin ?? 'user', platform: this.platform,
+          homeDir, knownMcpServers: session.options.mcpServers?.map(server => server.name),
+          nativePlanForbidden: initialMode === 'plan' && permission.toolKind !== 'read' && permission.toolKind !== 'search',
+        }) : undefined
+        if (session.mode !== initialMode || abort.signal.aborted || session.proc !== proc) {
+          proc.rpc.answer(request.id, { cancelled: true })
+          return
+        }
+        pendingGate = { payload, details: permission, abort, managed, autoAllowed: false }
         session.pendingGates.set(request.id, pendingGate)
         const mcpOrigin = mcpTool(payload.toolName)
         answer = await target.requestPermission(
@@ -2220,8 +2235,8 @@ export class PiConnection implements AgentConnection {
             toolEntryId,
             output,
             options,
-            risk: decision.risk,
-            ...(decision.reason ? { reason: decision.reason } : {}),
+            ...(facts ? { facts } : {}),
+            ...(decision.action === 'ask' ? { risk: decision.risk, reason: decision.reason } : {}),
             ...(permission.shell ? { shell: permission.shell } : {}),
             ...(mcpOrigin
               ? {
@@ -2400,6 +2415,10 @@ export class PiConnection implements AgentConnection {
     if (session.mode === null || session.pendingGates.size === 0) return
     const homeDir = this.homeDir()
     for (const gate of [...session.pendingGates.values()]) {
+      if (gate.managed) {
+        gate.abort.abort(new Error('Permission policy changed'))
+        continue
+      }
       const decision = evaluatePiPermission(gate.payload, gate.details, {
         mode: session.mode,
         cwd: session.cwd,

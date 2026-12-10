@@ -215,7 +215,7 @@ export interface HostsOptions {
   /** Makes a Marketplace API call of the agent host's with the account's access token. */
   marketCall?(call: MarketCall): Promise<MarketCallAnswer>
   /** An agent's settings tool reads or changes the daemon's settings. */
-  settingsCall?(call: unknown): SettingsCallAnswer
+  settingsCall?(call: unknown): SettingsCallAnswer | Promise<SettingsCallAnswer>
   /** Keeps a plugin's secret in the key store, or clears it; null once the store holds it. */
   installMcp?(entries: McpInstallEntry[]): Promise<string | null>
   /** Makes the key store's backup key if it has none: null once it is there, else why not. */
@@ -2324,12 +2324,17 @@ export class Hosts {
         break
       case 'host:settings-call':
         if (Number.isSafeInteger(message.callId)) {
+          const { callId } = message
           const run = this.options.settingsCall
-          this.agent.post({
-            type: 'settings-result',
-            callId: message.callId,
-            answer: run ? run(message.call) : { error: 'The daemon keeps no settings for agents.' },
-          })
+          void (
+            run
+              ? Promise.resolve(run(message.call))
+              : Promise.resolve<SettingsCallAnswer>({
+                  error: 'The daemon keeps no settings for agents.',
+                })
+          )
+            .catch((error): SettingsCallAnswer => ({ error: (error as Error).message }))
+            .then((answer) => this.agent.post({ type: 'settings-result', callId, answer }))
         }
         break
       case 'host:resolve-proxy': {

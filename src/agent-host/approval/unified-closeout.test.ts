@@ -1,28 +1,53 @@
-// 数据来源等价于 diy 解码器输出，2b 完成接线后必须替换为真实文件解码断言。
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   applyPersistentApprovalGrant,
   applyPersistentApprovalGrantDetailed,
   DEFAULT_APPROVAL_SETTINGS,
   type ApprovalSettings,
+  type PersistentApprovalGrant,
 } from '@shared/approval'
-import { parseAgyRule } from '../acp/agy-auto-policy'
+import { answerSettingsCall } from '../../main/settings-call'
+import { KETTU_ALLOW_PERSIST_OPTION_ID } from '@shared/permission-modes'
+import type { PermissionOption, StopReason, ToolEntry } from '@shared/thread'
+import { AgyUserAskRules, evaluateAgyPermission, parseAgyRule } from '../acp/agy-auto-policy'
+import type { AgentManager } from '../agents'
+import type { PermissionRequest, SessionTarget } from '../connection'
+import { Diagnostics } from '../diagnostics'
+import type { Projects } from '../projects'
+import type { ScratchFolders } from '../scratch'
+import { SessionManager, type SessionEvents } from '../sessions'
+import { returnedFile, sessionsFile } from '../storage'
+import { ApprovalAuditLog } from './audit'
+import { ApprovalEngine } from './engine'
 import { buildApprovalFacts, normalizeMcpToolName } from './facts'
 import { derivePersistentGrant, RuleEngine } from './rules'
+
+const BASIC_OPTIONS: PermissionOption[] = [
+  { id: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+  { id: 'reject-once', name: 'Reject', kind: 'reject_once' },
+]
 
 describe('Unified cross-harness approval closeout', () => {
   let tmpDir: string
   let projectDir: string
+  let auditDir: string
+  const managers: SessionManager[] = []
+
   beforeEach(async () => {
     tmpDir = await mkdtemp(path.join(tmpdir(), 'kettu-unified-approval-'))
     projectDir = path.join(tmpDir, 'project')
+    auditDir = path.join(tmpDir, 'approval-audit')
     await mkdir(projectDir, { recursive: true })
   })
 
   afterEach(async () => {
+    for (const m of managers.splice(0)) {
+      m.shutdown()
+      await m.flush()
+    }
     await rm(tmpDir, { recursive: true, force: true })
   })
 
@@ -37,6 +62,20 @@ describe('Unified cross-harness approval closeout', () => {
       const normalized = normalizeMcpToolName(raw)
       expect(normalized).toMatchObject({ canonicalServer: 'agy-fast', tool })
     }
+
+    // Legacy fallback splitMcpName also splits agy-fast_fast_read_slices into agy-fast/read_slices
+    const legacyDecision = evaluateAgyPermission(
+      {
+        toolCallId: 'legacy-1',
+        title: 'Run mcp_agy-fast_fast_read_slices',
+        kind: 'other',
+        status: 'pending',
+        rawInput: { outlines: ['src/index.ts'] },
+        ...({ name: 'mcp_agy-fast_fast_read_slices' } as Record<string, unknown>),
+      },
+      { cwd: projectDir, autoMode: true, allowed: undefined, platform: 'linux' },
+    )
+    expect(legacyDecision).toEqual({ action: 'allow', source: 'auto' })
 
     const engine = new RuleEngine()
     const ceiling = { mode: 'default', scopeActive: false, withinScope: true }
@@ -170,19 +209,29 @@ describe('Unified cross-harness approval closeout', () => {
 
   it('reads agy settings.json permissions.allow with ask and L3 redline priority', async () => {
     const fakeHome = path.join(tmpDir, 'agy-home')
-    const rules = {
-      allow: [
-        { action: 'mcp', target: 'custom-srv/*' },
-        { action: 'mcp', target: 'my_tool_list' },
-        { action: 'command', target: 'docker ps' },
-        { action: 'command', target: 'rm -rf' },
-        { action: 'write_file', target: 'src/' },
-      ],
-      ask: [
-        { action: 'mcp', target: 'custom-srv/danger_op' },
-        { action: 'command', target: 'docker ps --all' },
-      ],
-    }
+    const settingsDir = path.join(fakeHome, '.gemini', 'antigravity-cli')
+    await mkdir(settingsDir, { recursive: true })
+    await writeFile(
+      path.join(settingsDir, 'settings.json'),
+      JSON.stringify({
+        permissions: {
+          allow: [
+            'mcp(custom-srv/*)',
+            'mcp_my_tool_list',
+            'command(docker ps)',
+            'command(rm -rf)',
+            'write_file(src/)',
+          ],
+          ask: ['mcp(custom-srv/danger_op)', 'command(docker ps --all)'],
+        },
+      }),
+    )
+
+    const reader = new AgyUserAskRules()
+    const rules = await reader.readRules(fakeHome)
+    expect(rules.allow).toContainEqual(parseAgyRule('mcp(custom-srv/*)'))
+    expect(rules.allow).toContainEqual(parseAgyRule('mcp_my_tool_list'))
+    expect(rules.ask).toContainEqual(parseAgyRule('mcp(custom-srv/danger_op)'))
 
     const engine = new RuleEngine()
     const ceiling = { mode: 'default', scopeActive: false, withinScope: true }
@@ -300,6 +349,301 @@ describe('Unified cross-harness approval closeout', () => {
         })
       ).kind,
     ).toBe('l3_manual_once')
+  })
+
+  it('persists "Always allow" back to ApprovalSettings, hot-reloads RuleEngine across sessions/harnesses, and blocks non-user actors', async () => {
+    let persistedSettings: ApprovalSettings = { ...DEFAULT_APPROVAL_SETTINGS }
+    const persistedGrants: PersistentApprovalGrant[] = []
+    const targets = new Map<string, SessionTarget>()
+    let sessionSeq = 0
+    const endTurns: (() => void)[] = []
+
+    const audit = new ApprovalAuditLog({ dirPath: auditDir })
+    const engine = new ApprovalEngine({ settings: persistedSettings, audit })
+
+    const makeRuntime = (agentId: 'antigravity' | 'claude-code' | 'codex') => ({
+      agentId,
+      init: {
+        capabilities: {
+          loadSession: true,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection: {
+        isClosed: false,
+        closed: new Promise<void>(() => {}),
+        register: (acpId: string, t: SessionTarget) => {
+          targets.set(acpId, t)
+        },
+        unregister: () => {},
+        newSession: async () => ({
+          sessionId: `${agentId}-sess-${++sessionSeq}`,
+          config: [],
+          commands: [],
+        }),
+        loadSession: async () => ({ config: [], commands: [] }),
+        prompt: async () => {
+          await new Promise<void>((resolve) => {
+            endTurns.push(resolve)
+          })
+          return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+        },
+        cancel: async () => {},
+        closeSession: async () => {},
+      },
+    })
+
+    const runtimes = {
+      antigravity: makeRuntime('antigravity'),
+      'claude-code': makeRuntime('claude-code'),
+      codex: makeRuntime('codex'),
+    }
+
+    const sessions = new SessionManager({
+      platform: 'linux',
+      userDataPath: tmpDir,
+      approvalEngine: engine,
+      approvalAudit: audit,
+      persistApprovalGrant: async (grant) => {
+        persistedGrants.push(grant)
+        persistedSettings = applyPersistentApprovalGrant(persistedSettings, grant)
+        engine.updateSettings(persistedSettings)
+      },
+      agents: {
+        has: () => true,
+        assertEnabled: () => {},
+        runningConfig: () => null,
+        sessionsChanged: () => {},
+        restoreConfig: (_agentId: string, config: unknown[]) => config,
+        status: (id: keyof typeof runtimes) => ({
+          capabilities: runtimes[id].init.capabilities,
+          limits: [],
+        }),
+        whileOpening: (_agentId: string, start: Promise<unknown>) => start,
+        runtime: (id: keyof typeof runtimes) => runtimes[id],
+        ensureReady: async (id: keyof typeof runtimes) => runtimes[id],
+        name: (id: string) => id,
+        signedIn: () => {},
+        authRequired: () => {},
+        hasContext: () => false,
+        refreshLimits: async () => {},
+      } as unknown as AgentManager,
+      projects: {
+        list: () => [],
+        resolveDirectory: async (folder: string) => folder,
+        add: async () => {},
+      } as unknown as Projects,
+      scratch: { contains: () => false } as unknown as ScratchFolders,
+      file: sessionsFile(tmpDir, () => {}),
+      returned: returnedFile(tmpDir, () => {}),
+      portOpen: () => false,
+      threads: null,
+      reportsDir: path.join(tmpDir, 'reports'),
+      diagnostics: new Diagnostics(),
+      git: () => null,
+      events: new Proxy({} as SessionEvents, {
+        get: () => () => {},
+      }),
+      settings: () => ({ startModes: {}, approval: persistedSettings }) as never,
+    })
+    managers.push(sessions)
+    await sessions.load()
+
+    const agySession = await sessions.create({
+      agentId: 'antigravity',
+      projectPath: projectDir,
+      prompt: [{ type: 'text', text: 'push changes' }],
+    })
+    const claudeSession = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: projectDir,
+      prompt: [{ type: 'text', text: 'check repo' }],
+    })
+    const codexSession = await sessions.create({
+      agentId: 'codex',
+      projectPath: projectDir,
+      prompt: [{ type: 'text', text: 'run tools' }],
+    })
+
+    await vi.waitFor(() => expect(targets.size).toBe(3))
+    const agyTarget = targets.get('antigravity-sess-1')!
+    const claudeTarget = targets.get('claude-code-sess-2')!
+    const codexTarget = targets.get('codex-sess-3')!
+
+    const makeReq = (
+      id: string,
+      title: string,
+      toolKind: ToolEntry['toolKind'],
+    ): PermissionRequest => ({
+      toolCallId: `call-${id}`,
+      toolEntryId: id,
+      options: BASIC_OPTIONS,
+      output: {
+        patches: [
+          {
+            op: 'entry.add',
+            entry: {
+              kind: 'tool',
+              id,
+              title,
+              toolKind,
+              status: 'pending',
+              content: [],
+              locations: [],
+              permission: null,
+              permissionResult: null,
+            },
+          },
+        ],
+        effects: [],
+      },
+    })
+
+    // 1) Antigravity asks to run `git push origin feat` -> card offers persistent "Always allow: git push"
+    const gitPushFacts = await buildApprovalFacts({
+      harness: 'antigravity',
+      agentId: 'antigravity',
+      sessionId: agySession.id,
+      origin: 'user',
+      toolCallId: 'call-push-1',
+      rawToolName: 'run_command',
+      effectKind: 'execute',
+      cwd: projectDir,
+      commands: ['git push origin feat'],
+    })
+    const pushPromise = agyTarget.requestPermission(
+      { ...makeReq('tool-push-1', 'git push origin feat', 'execute'), facts: gitPushFacts },
+      new AbortController().signal,
+    )
+
+    await vi.waitFor(async () => {
+      const snap = await sessions.snapshot(agySession.id)
+      const e = snap.entries.find((x) => x.id === 'tool-push-1')
+      expect(e?.kind === 'tool' && e.permission).toBeTruthy()
+    })
+
+    const snap1 = await sessions.snapshot(agySession.id)
+    const pushEntry = snap1.entries.find((x) => x.id === 'tool-push-1') as ToolEntry
+    const persistOpt = pushEntry.permission!.options.find(
+      (o) => o.id === KETTU_ALLOW_PERSIST_OPTION_ID,
+    )
+    expect(persistOpt).toBeTruthy()
+    expect(persistOpt?.kind).toBe('allow_always')
+
+    // Bot actor cannot trigger persistent global allowlist write-back
+    await expect(
+      sessions.respondFromBot(
+        agySession.id,
+        pushEntry.permission!.requestId,
+        { optionId: KETTU_ALLOW_PERSIST_OPTION_ID },
+        undefined,
+        'bot',
+      ),
+    ).rejects.toThrow()
+
+    // Human user clicks persistent always-allow -> writes ApprovalSettings & resolves allow-once
+    const versionBefore = engine.getPolicyVersion()
+    await sessions.respond(agySession.id, pushEntry.permission!.requestId, {
+      optionId: KETTU_ALLOW_PERSIST_OPTION_ID,
+    })
+    await expect(pushPromise).resolves.toEqual({ optionId: 'allow-once' })
+    expect(persistedGrants).toContainEqual({
+      kind: 'command_prefix',
+      prefix: 'git push',
+      label: 'git push',
+    })
+    expect(persistedSettings.allowedCommandPrefixes).toContain('git push')
+    expect(engine.getPolicyVersion()).toBe(versionBefore + 1)
+
+    // 2) Claude Code fallback: natively unapproved `git push origin main` hits persisted L1 -> 0ms auto-allow!
+    const claudePushFacts = await buildApprovalFacts({
+      harness: 'claude-code',
+      agentId: 'claude-code',
+      sessionId: claudeSession.id,
+      origin: 'user',
+      toolCallId: 'call-claude-push',
+      rawToolName: 'Bash',
+      effectKind: 'execute',
+      cwd: projectDir,
+      commands: ['git push origin main'],
+    })
+    const claudePushAnswer = await claudeTarget.requestPermission(
+      { ...makeReq('tool-claude-push', 'git push origin main', 'execute'), facts: claudePushFacts },
+      new AbortController().signal,
+    )
+    expect(claudePushAnswer).toEqual({ optionId: 'allow-once' })
+
+    // 3) Codex fallback: trusted MCP `agy-fast/batch_search` hits L1 -> 0ms auto-allow!
+    const codexMcpFacts = await buildApprovalFacts({
+      harness: 'codex',
+      agentId: 'codex',
+      sessionId: codexSession.id,
+      origin: 'user',
+      toolCallId: 'call-codex-mcp',
+      rawToolName: 'mcp__agy-fast__batch_search',
+      effectKind: 'mcp',
+      cwd: projectDir,
+      rawArgs: { cwd: projectDir, queries: [{ type: 'text', pattern: 'foo' }] },
+    })
+    const codexMcpAnswer = await codexTarget.requestPermission(
+      { ...makeReq('tool-codex-mcp', 'agy-fast/batch_search', 'other'), facts: codexMcpFacts },
+      new AbortController().signal,
+    )
+    expect(codexMcpAnswer).toEqual({ optionId: 'allow-once' })
+
+    // 4) Even after persisting `git push`, Claude Code `git push --force` MUST hit L3 manualOnce seal!
+    const claudeForcePushFacts = await buildApprovalFacts({
+      harness: 'claude-code',
+      agentId: 'claude-code',
+      sessionId: claudeSession.id,
+      origin: 'user',
+      toolCallId: 'call-claude-force',
+      rawToolName: 'Bash',
+      effectKind: 'execute',
+      cwd: projectDir,
+      commands: ['git push --force origin main'],
+    })
+    const forcePromise = claudeTarget.requestPermission(
+      {
+        ...makeReq('tool-claude-force', 'git push --force origin main', 'execute'),
+        facts: claudeForcePushFacts,
+      },
+      new AbortController().signal,
+    )
+
+    await vi.waitFor(async () => {
+      const snap = await sessions.snapshot(claudeSession.id)
+      const e = snap.entries.find((x) => x.id === 'tool-claude-force')
+      expect(e?.kind === 'tool' && e.permission).toBeTruthy()
+    })
+    const claudeSnap = await sessions.snapshot(claudeSession.id)
+    const forceEntry = claudeSnap.entries.find((x) => x.id === 'tool-claude-force') as ToolEntry
+    expect(forceEntry.permission?.manualOnce).toBe(true)
+    expect(forceEntry.permission?.options.some((o) => o.id === KETTU_ALLOW_PERSIST_OPTION_ID)).toBe(
+      false,
+    )
+
+    await sessions.respond(claudeSession.id, forceEntry.permission!.requestId, {
+      optionId: 'reject-once',
+    })
+    await expect(forcePromise).resolves.toEqual({ optionId: 'reject-once' })
+
+    // 5) derivePersistentGrant refuses unsafe prefixes (rm, sh, sudo) and destructive MCPs
+    const unsafeRmFacts = await buildApprovalFacts({
+      harness: 'antigravity',
+      agentId: 'antigravity',
+      sessionId: 's1',
+      origin: 'user',
+      toolCallId: 'tc-unsafe',
+      rawToolName: 'run_command',
+      effectKind: 'execute',
+      cwd: projectDir,
+      commands: ['rm foo.txt'],
+    })
+    expect(derivePersistentGrant(unsafeRmFacts, DEFAULT_APPROVAL_SETTINGS)).toBeNull()
+
+    for (const end of endTurns) end()
   })
 
   it('refuses unsafe persistent prefixes', async () => {
@@ -587,6 +931,41 @@ describe('Unified cross-harness approval closeout', () => {
       ).kind,
     ).toBe('no_match')
 
+    // 7) Atomic append_approval_grant awaits flush, preserves concurrent edits, and rejects full lists
+    let flushed = false
+    let currentApproval: ApprovalSettings = {
+      ...DEFAULT_APPROVAL_SETTINGS,
+      forceManualAll: true,
+    }
+    const owner = {
+      settings: {
+        get: () => ({ approval: currentApproval }) as never,
+        update: (patch: unknown) => {
+          currentApproval = {
+            ...currentApproval,
+            ...(patch as { approval: Partial<ApprovalSettings> }).approval,
+          }
+          return { approval: currentApproval } as never
+        },
+        flush: async () => {
+          flushed = true
+        },
+      },
+      desktop: false,
+      facts: () => ({}),
+    }
+    const answer = await answerSettingsCall(
+      {
+        kind: 'append_approval_grant',
+        grant: { kind: 'mcp_server', server: 'github', label: 'github' },
+      },
+      owner,
+    )
+    expect('result' in answer).toBe(true)
+    expect(flushed).toBe(true)
+    expect(currentApproval.forceManualAll).toBe(true)
+    expect(currentApproval.trustedMcpServers).toContain('github')
+
     // Capacity check: 200 items -> rejects new item instead of silently truncating
     const fullSettings: ApprovalSettings = {
       ...DEFAULT_APPROVAL_SETTINGS,
@@ -599,5 +978,43 @@ describe('Unified cross-harness approval closeout', () => {
     })
     expect(fullResult.full).toBe(true)
     expect(fullResult.added).toBe(false)
+    currentApproval = fullSettings
+    const fullAnswer = await answerSettingsCall(
+      {
+        kind: 'append_approval_grant',
+        grant: { kind: 'mcp_server', server: 'srv-overflow', label: 'srv-overflow' },
+      },
+      owner,
+    )
+    expect('error' in fullAnswer).toBe(true)
+
+    // Flush failure rolls back settings update cleanly
+    currentApproval = { ...DEFAULT_APPROVAL_SETTINGS }
+    const failingOwner = {
+      settings: {
+        get: () => ({ approval: currentApproval }) as never,
+        update: (patch: unknown) => {
+          currentApproval = {
+            ...currentApproval,
+            ...(patch as { approval: Partial<ApprovalSettings> }).approval,
+          }
+          return { approval: currentApproval } as never
+        },
+        flush: async () => {
+          throw new Error('disk full')
+        },
+      },
+      desktop: false,
+      facts: () => ({}),
+    }
+    const failAnswer = await answerSettingsCall(
+      {
+        kind: 'append_approval_grant',
+        grant: { kind: 'mcp_server', server: 'broken-srv', label: 'broken-srv' },
+      },
+      failingOwner,
+    )
+    expect('error' in failAnswer).toBe(true)
+    expect(currentApproval.trustedMcpServers).not.toContain('broken-srv')
   })
 })

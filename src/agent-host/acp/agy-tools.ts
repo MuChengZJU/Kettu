@@ -45,7 +45,7 @@ function nonEmptyString(value: unknown): string | null {
 }
 
 /** The name agy gives the tool beside the call, which ACP has no field for. */
-function toolName(update: acp.ToolCallUpdate): string | null {
+export function toolName(update: acp.ToolCallUpdate): string | null {
   const name = (update as { name?: unknown }).name
   return typeof name === 'string' ? name : null
 }

@@ -18,6 +18,7 @@ import {
 } from './thread'
 
 /** Kettu-synthesized option id for session-scoped "Always allow in this session". */
+export { KETTU_ALLOW_FINE_SESSION_OPTION_ID, KETTU_ALLOW_PERSIST_OPTION_ID } from './approval'
 export const KETTU_ALLOW_SESSION_OPTION_ID = '__kettu_allow_session__'
 
 /** Kettu-synthesized option id for Bot-scoped persistent MCP tool authorization ("Always allow for this Bot"). */

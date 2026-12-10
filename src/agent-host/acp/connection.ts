@@ -41,6 +41,11 @@ import {
   type TokenTotals,
 } from '@shared/thread'
 import {
+  buildApprovalFacts,
+  extractToolInputSignals,
+  type ApprovalEffectKind,
+} from '../approval/facts'
+import {
   AgentRequestError,
   optionAnswer,
   type AgentConnection,
@@ -197,6 +202,7 @@ import {
   SESSION_ALLOW_OPTION_ID,
   buildSessionGrantOption,
   evaluateAgyPermission,
+  type AgyAskRule,
 } from './agy-auto-policy'
 import { AgyBackgroundWait, agyTailReader, type AgyTailReader } from './agy-background-wait'
 import { AgyCommands } from './agy-commands'
@@ -241,12 +247,15 @@ import {
 import { addModels, PromptChain, steersAgy, type ChainAnswer } from './agy-steering'
 import {
   agyAutoAllowed,
-  agyMcpOrigin,
   agyPlanUpdate,
   fromAgy,
   inWholeFile,
   onAgyOwnFiles,
   unwrapAgyMcpTool,
+  isAgyMcpAlwaysAllowed,
+  isAgyMcpAutoAllowed,
+  agyMcpOrigin,
+  toolName as agyToolName,
   type AgyAutoAllow,
 } from './agy-tools'
 import { fromCodeMode } from './code-mode'
@@ -960,59 +969,66 @@ export class AcpConnection implements AgentConnection {
           : ctx.params.toolCall
         const allowOnceId =
           ctx.params.options.find((option) => option.kind === 'allow_once')?.optionId ?? null
+        const approvalManaged = target.isApprovalEnabled?.() === true || target.isApprovalManaged?.() === true
         let agyDecision: ReturnType<typeof evaluateAgyPermission> | null = null
         let agyGrants: AgySessionGrants | undefined
+        let agyAskRules: readonly AgyAskRule[] | undefined
+        let agyAllowRules: readonly AgyAskRule[] | undefined
+        let agyAppDataDir: string | undefined
 
         if (this.agy) {
           const rootId = this.agyRootOf(ctx.params.sessionId)
           const access = this.agyAccess.get(rootId)
           const cwd = this.agyOpened.get(rootId)?.cwd ?? null
-          // 用户已切到完全访问（含回合运行中挂起或后台重启切换中）时，自动放行工具权限请求，
-          // 避免本轮或子代理结束前仍反复弹窗（仍遵守下方 PLUG-7 插件预检）。
+          agyAppDataDir = this.agyAppDataDirs.get(rootId)
+          // 用户已切到完全访问（含回合运行中挂起等待重启生效期间）时，自动放行工具权限请求，
+          // 避免本轮或子代理结束前仍反复弹窗（仍遵守下方统一审批 L3 红线 / PLUG-7 插件预检）。
           const fullAccess =
             access?.full === true ||
             access?.pending === FULL_ACCESS ||
             access?.switching === FULL_ACCESS
-          const autoMode = !fullAccess && this.agyMode(ctx.params.sessionId) === AUTO_MODE
-          agyGrants = this.agyGrantsOf(rootId)
-          const userAskRules = autoMode
-            ? await this.agyUserAskRules.read(this.hooks.home)
-            : undefined
-          agyDecision = fullAccess
-            ? { action: 'allow', source: 'always' }
-            : evaluateAgyPermission(asked, {
-                cwd,
-                autoMode,
-                allowed: this.autoAllowed.get(ctx.params.sessionId),
-                sessionGrants: agyGrants,
-                userAskRules,
-                agentHome: this.hooks.home,
-                agyAppDataDir: this.agyAppDataDirs.get(rootId),
-              })
-          if (agyDecision.action === 'allow' && allowOnceId !== null) {
-            // 遵守 PLUG-7：即便命中自动放行，也必须先经过已安装插件的权限预检（插件可拒绝、不能批准）。
-            if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-              const shaped = fromAgy(asked)
-              const context = target.context()
-              const toolCall = askedCall(shaped, this.naming, context)
-              const { entryId, output } = mapPermissionToolCall(toolCall, context)
-              const denied = await target.checkPermissionPlugin(
-                {
-                  toolCallId: ctx.params.toolCall.toolCallId,
-                  toolEntryId: entryId,
-                  output,
-                  options: mapPermissionOptions(ctx.params.options),
-                },
-                ctx.signal,
-              )
-              if (denied !== null) {
-                const picked = optionAnswer(denied)
-                return picked === 'cancelled'
-                  ? { outcome: { outcome: 'cancelled' } }
-                  : { outcome: { outcome: 'selected', optionId: picked.optionId } }
+          const userRules = await this.agyUserAskRules.readRules(this.hooks.home)
+          agyAskRules = userRules.ask
+          agyAllowRules = userRules.allow
+          if (!approvalManaged) {
+            const autoMode = !fullAccess && this.agyMode(ctx.params.sessionId) === AUTO_MODE
+            agyGrants = this.agyGrantsOf(rootId)
+            agyDecision = fullAccess
+              ? { action: 'allow', source: 'always' }
+              : evaluateAgyPermission(asked, {
+                  cwd,
+                  autoMode,
+                  allowed: this.autoAllowed.get(ctx.params.sessionId),
+                  sessionGrants: agyGrants,
+                  userAskRules: agyAskRules,
+                  agentHome: this.hooks.home,
+                  agyAppDataDir,
+                })
+            if (agyDecision.action === 'allow' && allowOnceId !== null) {
+              // 遵守 PLUG-7：即便命中自动放行，也必须先经过已安装插件的权限预检（插件可拒绝、不能批准）。
+              if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
+                const shaped = fromAgy(asked)
+                const context = target.context()
+                const toolCall = askedCall(shaped, this.naming, context)
+                const { entryId, output } = mapPermissionToolCall(toolCall, context)
+                const denied = await target.checkPermissionPlugin(
+                  {
+                    toolCallId: ctx.params.toolCall.toolCallId,
+                    toolEntryId: entryId,
+                    output,
+                    options: mapPermissionOptions(ctx.params.options),
+                  },
+                  ctx.signal,
+                )
+                if (denied !== null) {
+                  const picked = optionAnswer(denied)
+                  return picked === 'cancelled'
+                    ? { outcome: { outcome: 'cancelled' } }
+                    : { outcome: { outcome: 'selected', optionId: picked.optionId } }
+                }
               }
+              return { outcome: { outcome: 'selected', optionId: allowOnceId } }
             }
-            return { outcome: { outcome: 'selected', optionId: allowOnceId } }
           }
         }
 
@@ -1024,7 +1040,7 @@ export class AcpConnection implements AgentConnection {
             access !== undefined &&
             !access.nativeMode &&
             (access.mode === GROK_FULL_ACCESS_MODE || access.switchingTo === GROK_FULL_ACCESS_MODE)
-          if (grokFullAccess) {
+          if (!approvalManaged && grokFullAccess) {
             if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
               const context = target.context()
               const toolCall = askedCall(ctx.params.toolCall, this.naming, context)
@@ -1048,21 +1064,113 @@ export class AcpConnection implements AgentConnection {
             return { outcome: { outcome: 'selected', optionId: allowOnceId } }
           }
         }
+        const includeFacts = approvalManaged || target.isApprovalEnabled?.()
+        const approvalFacts = includeFacts
+          ? await (async () => {
+              const meta = target.approvalMeta?.()
+              const rootId = this.agy
+                ? this.agyRootOf(ctx.params.sessionId)
+                : (meta?.rootSessionId ?? ctx.params.sessionId)
+              const opened = this.agy ? this.agyOpened.get(rootId) : undefined
+              const cwd = this.agy ? (opened?.cwd ?? meta?.cwd ?? null) : (meta?.cwd ?? null)
+              const knownMcpServers = opened?.options.mcpServers?.map((s) => s.name)
+              const rawMeta =
+                typeof asked._meta === 'object' && asked._meta !== null
+                  ? (asked._meta as Record<string, unknown>)
+                  : null
+              const rawToolName =
+                (this.agy ? agyToolName(asked) : null) ||
+                (typeof rawMeta?.toolName === 'string' && rawMeta.toolName) ||
+                (typeof asked.title === 'string' && asked.title) ||
+                'tool'
+              const kind = asked.kind
+              const effectKind: ApprovalEffectKind = rawToolName.startsWith('mcp_')
+                ? 'mcp'
+                : kind === 'read'
+                  ? 'read'
+                  : kind === 'search'
+                    ? 'search'
+                    : kind === 'edit'
+                      ? 'write'
+                      : kind === 'delete'
+                        ? 'delete'
+                        : kind === 'execute'
+                          ? 'execute'
+                          : kind === 'fetch'
+                            ? 'fetch'
+                            : 'other'
+              const rawInput =
+                typeof asked.rawInput === 'object' &&
+                asked.rawInput !== null &&
+                !Array.isArray(asked.rawInput)
+                  ? (asked.rawInput as Record<string, unknown>)
+                  : null
+              const locs = Array.isArray(asked.locations)
+                ? asked.locations
+                    .map((l) => (typeof l?.path === 'string' ? l.path : ''))
+                    .filter(Boolean)
+                : []
+              const signals = extractToolInputSignals(rawToolName, effectKind, rawInput, locs)
+              // Native ACP fallback can evaluate a structured command. Keep requests without
+              // executable facts on the host's existing fail-closed path.
+              if (
+                !approvalManaged &&
+                (effectKind !== 'execute' || !signals.commands.length)
+              )
+                return undefined
+              const ann =
+                (typeof rawMeta?.annotations === 'object' && rawMeta.annotations !== null
+                  ? (rawMeta.annotations as Record<string, unknown>)
+                  : typeof rawMeta?.mcpAnnotations === 'object' && rawMeta.mcpAnnotations !== null
+                    ? (rawMeta.mcpAnnotations as Record<string, unknown>)
+                    : null) ?? null
+              const agentId = meta?.agentId ?? this.hooks.agentId ?? 'antigravity'
+              return buildApprovalFacts({
+                harness: this.agy ? 'antigravity' : harnessOf(agentId),
+                agentId,
+                sessionId: ctx.params.sessionId,
+                rootSessionId: rootId,
+                origin: meta?.origin ?? 'user',
+                isSubagent: ctx.params.sessionId !== rootId || meta?.origin === 'subagent',
+                toolCallId: ctx.params.toolCall.toolCallId,
+                rawToolName,
+                effectKind,
+                cwd,
+                platform: process.platform as Platform,
+                rawArgs: rawInput,
+                ...(knownMcpServers && knownMcpServers.length > 0 ? { knownMcpServers } : {}),
+                ...(this.agy ? { mcpOrigin: agyMcpOrigin(asked) } : {}),
+                ...signals,
+                ...(ann
+                  ? {
+                      mcpHints: {
+                        ...(typeof ann.readOnlyHint === 'boolean'
+                          ? { readOnlyHint: ann.readOnlyHint }
+                          : {}),
+                        ...(typeof ann.destructiveHint === 'boolean'
+                          ? { destructiveHint: ann.destructiveHint }
+                          : {}),
+                      },
+                    }
+                  : {}),
+              })
+            })()
+          : undefined
 
         let ompDecision: OmpPolicyDecision | null = null
         let ompState: OmpAccess | undefined
         if (this.omp) {
           ompState = this.ompAccess.get(ctx.params.sessionId)
-          if (ompState && !ompState.nativeMode) {
+          if (ompState && (approvalManaged || !ompState.nativeMode)) {
             ompDecision = evaluateOmpPermission(ctx.params.toolCall, {
-              mode: ompState.switchingTo ?? ompState.mode,
+              mode: approvalManaged ? 'default' : ompState.switchingTo ?? ompState.mode,
               cwd: ompState.cwd,
               enforced: ompState.enforced,
-              grants: ompState.grants,
+              grants: approvalManaged ? undefined : ompState.grants,
               platform: this.hooks.platform,
               homeDir: this.hooks.home,
             })
-            if (ompDecision.action === 'allow' && allowOnceId !== null) {
+            if (!approvalManaged && ompDecision.action === 'allow' && allowOnceId !== null) {
               // Respect PLUG-7: even auto-allowed calls run installed permission plugin preflight.
               if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
                 const context = target.context()
@@ -1099,12 +1207,13 @@ export class AcpConnection implements AgentConnection {
         const toolCall = askedCall(shaped, this.naming, context)
         const { entryId, output } = mapPermissionToolCall(toolCall, context)
         const options =
-          this.omp && ompDecision !== null
+          !approvalManaged && this.omp && ompDecision !== null
             ? ompPermissionOptions(ctx.params.options, ompDecision)
             : mapPermissionOptions(ctx.params.options)
         // agy ACP 仅提供 allow_once / reject_once；对非高危拦截补齐「本会话总是允许」选项。
         if (
           this.agy &&
+          !approvalManaged &&
           agyDecision?.action === 'ask' &&
           agyDecision.sessionGrant &&
           allowOnceId !== null &&
@@ -1172,6 +1281,16 @@ export class AcpConnection implements AgentConnection {
               : ompDecision?.action === 'ask'
                 ? ompDecision
                 : null
+          const agyAutoAllow = this.autoAllowed.get(ctx.params.sessionId)
+          const toolName = agyToolName(asked)
+          const autoAllowedTools =
+            toolName &&
+            (isAgyMcpAlwaysAllowed(asked, agyAutoAllow) ||
+              (this.agy &&
+                this.agyMode(ctx.params.sessionId) === AUTO_MODE &&
+                isAgyMcpAutoAllowed(asked, agyAutoAllow)))
+              ? new Set([toolName])
+              : undefined
           answer = await target.requestPermission(
             {
               toolCallId: ctx.params.toolCall.toolCallId,
@@ -1185,6 +1304,20 @@ export class AcpConnection implements AgentConnection {
                     ...(riskDecision.reason ? { reason: riskDecision.reason } : {}),
                   }
                 : {}),
+              ...(approvalFacts ? { facts: approvalFacts } : {}),
+              ...(agyAskRules && agyAskRules.length > 0 ? { agyUserAskRules: agyAskRules } : {}),
+              ...(agyAllowRules && agyAllowRules.length > 0
+                ? { agyUserAllowRules: agyAllowRules }
+                : {}),
+              ...(autoAllowedTools && autoAllowedTools.size > 0 ? { autoAllowedTools } : {}),
+              ...(this.agy
+                ? {
+                    safeTempExtra: {
+                      agentHome: this.hooks.home ?? null,
+                      agyAppDataDir: agyAppDataDir ?? null,
+                    },
+                  }
+                : {}),
             },
             ctx.signal,
           )
@@ -1194,9 +1327,10 @@ export class AcpConnection implements AgentConnection {
         }
         const picked = optionAnswer(answer)
         if (picked === 'cancelled') return { outcome: { outcome: 'cancelled' } }
-        // 用户点击 Kettu 合成的「本会话总是允许」时记住授权，并把原 allow_once ID 回传给 agy。
+        // 非统一审批回退模式：记住旧版内存态会话授权，并把原 allow_once ID 回传给 agy。
         if (
           this.agy &&
+          !approvalManaged &&
           picked.optionId === SESSION_ALLOW_OPTION_ID &&
           agyDecision?.action === 'ask' &&
           agyDecision.sessionGrant &&
@@ -1208,6 +1342,7 @@ export class AcpConnection implements AgentConnection {
         // Record fine-grained OMP session grant and return allow_once so OMP stays reversible.
         if (
           this.omp &&
+          !approvalManaged &&
           picked.optionId === OMP_SESSION_ALLOW_OPTION_ID &&
           ompDecision?.action === 'ask' &&
           ompDecision.sessionGrant &&
