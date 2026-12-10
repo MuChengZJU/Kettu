@@ -4,6 +4,13 @@
 // process, and the next prompt starts another that resumes the session. The wire lists no models,
 // so the menus show the list dsh gives in its ACP mode, read in a process of its own.
 
+import {
+  buildApprovalFacts,
+  extractToolInputSignals,
+  type ApprovalEffectKind,
+} from '../approval/facts'
+import type { Platform } from '@shared/platform'
+import { nativeApprovalMode } from '@shared/permission-modes'
 import type { ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -36,7 +43,7 @@ import {
   type MapperOutput,
   type SubagentState,
 } from '../session-updates'
-import { SessionMapper, tokenTotals } from './mapper'
+import { dshShellOf, SHELL_TOOLS, SessionMapper, tokenTotals } from './mapper'
 import {
   CONFIG,
   DEFAULT_LEVEL,
@@ -632,6 +639,12 @@ export class DshConnection implements AgentConnection {
     return session
   }
 
+  fullAccessRedlineCoverage(sessionId: string) {
+    return this.sessions.get(sessionId)?.options.approvalManaged
+      ? ('reported-only' as const)
+      : ('uncovered' as const)
+  }
+
   async newSession(cwd: string, options: SessionOptions = {}): Promise<OpenedSession> {
     this.assertOpen()
     await this.refresh()
@@ -846,7 +859,20 @@ export class DshConnection implements AgentConnection {
           session.preset = value
         }
         if (session.proc && !session.proc.stopping) {
-          const commands = modeCommands(from, session)
+          const commands = modeCommands(
+            {
+              ...from,
+              preset: nativeApprovalMode('deepseek', from.preset, session.options.approvalManaged),
+            },
+            {
+              plan: session.plan,
+              preset: nativeApprovalMode(
+                'deepseek',
+                session.preset,
+                session.options.approvalManaged,
+              ),
+            },
+          )
           const sendCommands = async (): Promise<void> => {
             for (const command of commands) await this.command(session, command)
           }
@@ -934,7 +960,11 @@ export class DshConnection implements AgentConnection {
         ...env,
         ...spec.env,
         ...patch.env,
-        DSH_PERMISSION_MODE: session.preset,
+        DSH_PERMISSION_MODE: nativeApprovalMode(
+          'deepseek',
+          session.preset,
+          session.options.approvalManaged,
+        ),
       },
     })
     const { stream, close } = messageStream({
@@ -997,7 +1027,10 @@ export class DshConnection implements AgentConnection {
     }
     // A resumed session keeps the mode dsh stored, which a change while it had no process missed.
     const commands = session.persisted
-      ? [`/permission ${session.preset}`, session.plan ? '/plan' : '/plan off']
+      ? [
+          `/permission ${nativeApprovalMode('deepseek', session.preset, session.options.approvalManaged)}`,
+          session.plan ? '/plan' : '/plan off',
+        ]
       : session.plan
         ? ['/plan']
         : []
@@ -1199,7 +1232,12 @@ export class DshConnection implements AgentConnection {
       }
       case 'permission/preset': {
         const { preset } = event.data as EventData['permission/preset']
-        if (preset !== session.preset && isMode(preset) && preset !== 'plan') {
+        if (
+          preset !==
+            nativeApprovalMode('deepseek', session.preset, session.options.approvalManaged) &&
+          isMode(preset) &&
+          preset !== 'plan'
+        ) {
           session.preset = preset
           this.config(session)
         }
@@ -1292,7 +1330,55 @@ export class DshConnection implements AgentConnection {
   ): Promise<ApprovalOutcome> {
     const target = this.targetFor(params.sessionId)
     if (!target || !params.callId) return 'cancelled'
+    const mapper = this.children.get(params.sessionId)?.mapper ?? session.mapper
+    const call = mapper.call(params.callId)
+    const rawToolName = call?.name ?? 'unknown'
+    const explicitShell = dshShellOf(rawToolName)
+    const approvalFacts =
+      session.options.approvalManaged || target.isApprovalEnabled?.()
+        ? await (async () => {
+            const meta = target.approvalMeta?.()
+            const effectKind: ApprovalEffectKind = rawToolName.startsWith('mcp__')
+              ? 'mcp'
+              : rawToolName === 'read_file' || rawToolName === 'read'
+                ? 'read'
+                : rawToolName === 'grep' || rawToolName === 'glob' || rawToolName === 'search'
+                  ? 'search'
+                  : rawToolName === 'write_file' ||
+                      rawToolName === 'edit_file' ||
+                      rawToolName === 'write' ||
+                      rawToolName === 'edit'
+                    ? 'write'
+                    : SHELL_TOOLS.has(rawToolName) ||
+                        rawToolName === 'shell' ||
+                        rawToolName === 'run_command'
+                      ? 'execute'
+                      : 'other'
+            const signals = call
+              ? extractToolInputSignals(rawToolName, effectKind, call.args)
+              : { commands: [], readPaths: [], writePaths: [], deletePaths: [], urls: [] }
+            return buildApprovalFacts({
+              harness: 'deepseek',
+              agentId: meta?.agentId ?? 'deepseek',
+              sessionId: params.sessionId,
+              rootSessionId: meta?.rootSessionId ?? session.id,
+              origin: meta?.origin ?? 'user',
+              isSubagent: params.sessionId !== session.id || meta?.origin === 'subagent',
+              toolCallId: params.callId!,
+              rawToolName,
+              effectKind,
+              cwd: session.cwd,
+              platform: process.platform as Platform,
+              ...(explicitShell ? { shell: explicitShell } : {}),
+              rawArgs: call?.args ?? null,
+              ...signals,
+              completeness: !call || !call.argsValid ? 'unparseable' : 'complete',
+            })
+          })()
+        : undefined
     const request = {
+      ...(approvalFacts ? { facts: approvalFacts } : {}),
+      ...(explicitShell ? { shell: explicitShell } : {}),
       toolCallId: params.callId,
       toolEntryId: `t:${params.callId}`,
       output: { patches: [], effects: [] },
@@ -1302,7 +1388,12 @@ export class DshConnection implements AgentConnection {
       ],
     }
     // 会话已切到完全访问（含正在运行的回合与已启动原生子代理）时自动放行，但先遵守 PLUG-7 插件预检。
-    if (!session.plan && session.preset === 'danger-full-access') {
+    if (
+      !session.options.approvalManaged &&
+      !target.isApprovalEnabled?.() &&
+      !session.plan &&
+      session.preset === 'danger-full-access'
+    ) {
       if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
         const denied = await target.checkPermissionPlugin(request, signal)
         if (denied !== null) {

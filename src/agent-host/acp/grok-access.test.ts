@@ -379,6 +379,19 @@ describe('AcpConnection 对 Grok 权限模式的托管', () => {
     mock.connection.close()
   })
 
+  it('keeps yolo off for a managed full-access selection', async () => {
+    const mock = connectGrok({ nativeFullMode: true })
+    await mock.connection.initialize('1')
+    const opened = await mock.connection.newSession('/repo', {
+      approvalManaged: true,
+      fullAccess: true,
+    })
+    expect(modeValue(opened.config)).toBe(GROK_FULL_ACCESS_MODE)
+    expect(mock.openedMeta.at(-1)?.meta ?? {}).not.toHaveProperty(GROK_DEFAULT_YOLO_META)
+    expect(mock.yoloNotifications.at(-1)).toMatchObject({ yolo_mode: false, auto_mode: false })
+    mock.connection.close()
+  })
+
   it('以 fullAccess 打开/加载/恢复会话时直入完全访问并发送隔离通知与 _meta', async () => {
     const mock = connectGrok()
     await mock.connection.initialize('0.1.54')

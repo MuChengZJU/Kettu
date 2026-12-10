@@ -87,6 +87,9 @@ export const SESSION_LIST_DELTA_FEATURE = 'session-list-delta'
  */
 export const SESSION_SCOPE_FEATURE = 'session-scope'
 
+/** Internal work permission RPC preserves the authenticated responder category. */
+export const WORK_PERMISSION_ACTOR_FEATURE = 'work-permission-actor'
+
 /**
  * 大响应流式分块传输能力：客户端在 hello 中声明后，超过 64 KiB 的纯 JSON RPC 回答
  * 改以 `response.stream` 控制头配合 `bytes` 字节流与 `stream.end` 分块发送，避免阻塞高优控制帧与实时补丁；

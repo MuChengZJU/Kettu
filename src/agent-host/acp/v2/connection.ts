@@ -5,6 +5,7 @@
 // via `state_update` notifications. This class bridges that state machine onto Kettu's neutral
 // `AgentConnection` contract.
 
+import { nativeApprovalMode } from '@shared/permission-modes'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { Readable, Writable } from 'node:stream'
@@ -340,6 +341,7 @@ export class AcpV2Connection implements AgentConnection {
   private readonly agyAppDataDirs = new Map<string, string>()
   private readonly agyModes = new Map<string, ConfigOption>()
   private version: string | null = null
+  private readonly managedModes = new Map<string, string | null>()
   private fullAccess = false
   private agyAppDataDirRouting = false
   readonly offersFullAccess?: () => boolean
@@ -599,7 +601,10 @@ export class AcpV2Connection implements AgentConnection {
     target: SessionTarget,
     run: SessionRunState,
   ) {
-    if (this.cursor && SessionUpdate.isConfigOptionUpdate(update)) {
+    if (
+      (this.cursor || this.managedModes.get(sessionId)) &&
+      SessionUpdate.isConfigOptionUpdate(update)
+    ) {
       return {
         patches: [
           {
@@ -607,7 +612,7 @@ export class AcpV2Connection implements AgentConnection {
             changes: {
               config: mergeConfig(
                 target.context().thread.session.config,
-                this.mapConfig(update.configOptions),
+                this.shownModes(sessionId, this.mapConfig(update.configOptions)),
               ),
             },
           },
@@ -980,6 +985,7 @@ export class AcpV2Connection implements AgentConnection {
     if (target && this.targets.get(sessionId) !== target) return
     this.targets.delete(sessionId)
     if (options?.unload) return
+    this.managedModes.delete(sessionId)
     this.pending.delete(sessionId)
     this.cancelTraces.delete(sessionId)
     this.acpMetrics.forget(sessionId)
@@ -1233,6 +1239,14 @@ export class AcpV2Connection implements AgentConnection {
     }
   }
 
+  fullAccessRedlineCoverage(sessionId: string) {
+    return this.managedModes.has(sessionId) &&
+      this.hooks.agentId &&
+      ['antigravity', 'omp', 'grok', 'claude-code'].includes(harnessOf(this.hooks.agentId))
+      ? ('reported-only' as const)
+      : ('uncovered' as const)
+  }
+
   async newSession(cwd: string, options: SessionOptions = {}): Promise<OpenedSession> {
     const meta = sessionMeta(this.hooks.agentId, options)
     const servers = v2McpServers(options.mcpServers, this.mcpSupport)
@@ -1259,7 +1273,11 @@ export class AcpV2Connection implements AgentConnection {
     }
     // In v2, setup responses carry the authoritative `availableCommands` (omitted means none).
     this.applySetupCommands(response.sessionId, mapV2Commands(response.availableCommands))
-    const config = this.mapConfig(response.configOptions)
+    const config = await this.openedModes(
+      response.sessionId,
+      options,
+      this.mapConfig(response.configOptions),
+    )
     if (!options.hidden) this.rememberAgyMode(response.sessionId, config)
     return {
       sessionId: response.sessionId,
@@ -1302,7 +1320,11 @@ export class AcpV2Connection implements AgentConnection {
       }
     }
     this.applySetupCommands(sessionId, mapV2Commands(response.availableCommands))
-    const config = this.mapConfig(response.configOptions)
+    const config = await this.openedModes(
+      sessionId,
+      options,
+      this.mapConfig(response.configOptions),
+    )
     if (!options.hidden) this.rememberAgyMode(sessionId, config)
     return { config }
   }
@@ -1327,7 +1349,11 @@ export class AcpV2Connection implements AgentConnection {
       }),
     )
     this.applySetupCommands(sessionId, mapV2Commands(response.availableCommands))
-    const config = this.mapConfig(response.configOptions)
+    const config = await this.openedModes(
+      sessionId,
+      options,
+      this.mapConfig(response.configOptions),
+    )
     if (!options.hidden) this.rememberAgyMode(sessionId, config)
     return { config }
   }
@@ -1379,7 +1405,12 @@ export class AcpV2Connection implements AgentConnection {
         }),
       )
     }
-    const full = this.agy && this.fullAccess && options.fullAccess === true && !options.hidden
+    const full =
+      !options.approvalManaged &&
+      this.agy &&
+      this.fullAccess &&
+      options.fullAccess === true &&
+      !options.hidden
     let response: Awaited<ReturnType<typeof open>>
     try {
       response = await open(full)
@@ -1409,7 +1440,11 @@ export class AcpV2Connection implements AgentConnection {
       }
     }
     this.applySetupCommands(response.sessionId, mapV2Commands(response.availableCommands))
-    let config = this.mapConfig(response.configOptions)
+    let config = await this.openedModes(
+      response.sessionId,
+      options,
+      this.mapConfig(response.configOptions),
+    )
     if (
       this.agy &&
       !options.hidden &&
@@ -1722,6 +1757,39 @@ export class AcpV2Connection implements AgentConnection {
     }
   }
 
+  private async openedModes(
+    sessionId: string,
+    options: SessionOptions,
+    config: ConfigOption[],
+  ): Promise<ConfigOption[]> {
+    if (!options.approvalManaged) {
+      this.managedModes.delete(sessionId)
+      return config
+    }
+    this.managedModes.set(sessionId, null)
+    const mode = config.find((item) => item.category === 'mode')
+    const harness = this.hooks.agentId && harnessOf(this.hooks.agentId)
+    if (
+      mode &&
+      harness &&
+      typeof mode.value === 'string' &&
+      nativeApprovalMode(harness, mode.value, true) !== mode.value
+    )
+      return this.setConfigOption(sessionId, mode.id, mode.value, true)
+    return config
+  }
+
+  private shownModes(sessionId: string, config: ConfigOption[]): ConfigOption[] {
+    const selected = this.managedModes.get(sessionId)
+    const harness = this.hooks.agentId && harnessOf(this.hooks.agentId)
+    if (!selected || !harness) return config
+    return config.map((item) =>
+      item.category === 'mode' && item.value === nativeApprovalMode(harness, selected, true)
+        ? { ...item, value: selected }
+        : item,
+    )
+  }
+
   async setMode(sessionId: string, modeId: string): Promise<void> {
     // Dedicated `session/set_mode` was removed in v2; route to the mode config option instead.
     const config = this.targets.get(sessionId)?.context().thread.session.config ?? []
@@ -1733,10 +1801,23 @@ export class AcpV2Connection implements AgentConnection {
     sessionId: string,
     optionId: string,
     value: string | boolean,
+    isModeOption = false,
   ): Promise<ConfigOption[]> {
-    const wireValue = this.cursor
-      ? encodeCursorConfigValue(optionId, value, this.cursorBooleanSelects)
+    const mode =
+      isModeOption ||
+      optionId === 'mode' ||
+      this.targets
+        .get(sessionId)
+        ?.context()
+        .thread.session.config.some((item) => item.id === optionId && item.category === 'mode')
+    const managed =
+      mode && this.managedModes.has(sessionId) && this.hooks.agentId && typeof value === 'string'
+    const native = managed
+      ? nativeApprovalMode(harnessOf(this.hooks.agentId!), value as string, true)
       : value
+    const wireValue = this.cursor
+      ? encodeCursorConfigValue(optionId, native, this.cursorBooleanSelects)
+      : native
     const response = await this.call(() =>
       this.connection.agent.request(
         methods.agent.session.setConfigOption,
@@ -1745,7 +1826,8 @@ export class AcpV2Connection implements AgentConnection {
           : { sessionId, configId: optionId, type: 'id' as const, value: wireValue },
       ),
     )
-    return this.mapConfig(response.configOptions)
+    if (managed) this.managedModes.set(sessionId, native === value ? null : (value as string))
+    return this.shownModes(sessionId, this.mapConfig(response.configOptions))
   }
 
   async authenticate(methodId: string, client?: SignInClient): Promise<void> {

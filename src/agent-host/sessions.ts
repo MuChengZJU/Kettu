@@ -4203,6 +4203,14 @@ export class SessionManager {
     let becameNonEmpty = false
     for (const rawPatch of patches) {
       let patch = rawPatch
+      if (patch.op === 'session.update' && patch.changes.config) {
+        const mode = patch.changes.config.find(option => option.category === 'mode' || option.id === 'mode')?.value
+        const full = typeof mode === 'string' && isFullAccessMode(mode)
+        if (full || live.thread.session.fullAccessRedlineCoverage) {
+          const coverage = full ? this.fullAccessCoverage(live) : null
+          patch = { ...patch, changes: { ...patch.changes, fullAccessRedlineCoverage: coverage } }
+        }
+      }
       if (
         patch.op === 'session.update' &&
         'lastRequest' in patch.changes &&
@@ -11769,6 +11777,7 @@ export class SessionManager {
       requestPermission: (request, signal) => this.requestPermission(live, request, signal),
       isApprovalManaged: () => this.isApprovalManaged(record.agentId),
       isApprovalEnabled: () => this.isApprovalEnabled(),
+      approvalSettlementGuard: () => this.approvalSettlementGuard(live),
       approvalMeta: () => ({
         agentId: record.agentId,
         origin: record.origin,
@@ -27047,6 +27056,38 @@ export class SessionManager {
     ])
   }
 
+  private fullAccessCoverage(live: Live) {
+    return this.isApprovalEnabled() && this.isApprovalManaged(live.record.agentId)
+      ? live.connection?.fullAccessRedlineCoverage?.(live.record.acpSessionId) ?? 'uncovered'
+      : 'uncovered'
+  }
+
+  refreshApprovalCoverage(): void {
+    for (const live of this.live.values()) {
+      if (!isFullAccessMode(this.currentSessionMode(live) ?? undefined)) continue
+      const coverage = this.fullAccessCoverage(live)
+      if (live.thread.session.fullAccessRedlineCoverage !== coverage)
+        this.update(live, { fullAccessRedlineCoverage: coverage })
+    }
+  }
+
+  private approvalSettlementGuard(live: Live): () => boolean {
+    const chain = this.approvalChain(live)
+    const state = (node: Live) => JSON.stringify([
+      node.record.agentId, node.record.origin, node.record.bot?.botId,
+      sessionWorkspace(node.record, this.deps.platform), node.routineScope, this.currentSessionMode(node),
+    ])
+    const snapshots = chain.map(state)
+    const version = this.deps.approvalEngine?.getPolicyVersion()
+    const grants = this.deps.approvalEngine?.grants.settlementGuard(chain.map(node => node.id))
+    return () => {
+      const now = this.approvalChain(live)
+      return this.live.get(live.id) === live && version === this.deps.approvalEngine?.getPolicyVersion() &&
+        grants?.() !== false && chain.length === now.length && chain.every((node, i) =>
+          now[i] === node && !node.closing && !node.turn?.cancelRequested && state(node) === snapshots[i])
+    }
+  }
+
   private currentSessionMode(live: Live): string | null {
     const modeOption = live.thread.session.config.find(
       (opt) => opt.category === 'mode' || opt.id === 'mode',
@@ -27148,9 +27189,7 @@ export class SessionManager {
           (!task || this.stepAnswer(live, request, node) !== null)
         return { routine: routine || explicitRead, task, within }
       }
-      const workspaceKey = (node: Live) =>
-        JSON.stringify(sessionWorkspace(node.record, this.deps.platform))
-      const workspaces = chain.map(workspaceKey)
+      const contextCurrent = this.approvalSettlementGuard(live)
       const scopes = chain.map(scopeFor)
       const anyScopeActive = scopes.some((s) => s.routine || s.task)
       const scopeAllowed = scopes.every((s) => s.within)
@@ -27161,7 +27200,6 @@ export class SessionManager {
           : 'routine'
       const engine = this.deps.approvalEngine
       const policyVersion = engine.getPolicyVersion()
-      const grantCurrent = engine.grants.settlementGuard(chain.map((node) => node.id))
       const directories = sessionWorkspace(live.record, this.deps.platform).extraRoots
       if (!isInteractive && !request.nonBlocking && chain.at(-1)?.record.origin !== 'subagent') {
         grant = await deriveGrant(
@@ -27189,6 +27227,7 @@ export class SessionManager {
         options: request.options,
         ceiling: {
           mode: effectiveMode,
+          ...(isFullAccessMode(this.currentSessionMode(live) ?? undefined) ? { fullAccessRedlineCoverage: this.fullAccessCoverage(live) } : {}),
           ...(chain.some(node => node.record.origin === 'routine' && !node.routineTurnEnded && node.record.permissionPolicy?.level === 'full-access') ? { routinePermissionMode: 'full-access' } : {}),
           additionalDirectories: directories,
           scopeActive: anyScopeActive,
@@ -27215,7 +27254,7 @@ export class SessionManager {
         const currentChain = this.approvalChain(live)
         return (
           evaluation.kind !== 'passthrough_interactive' &&
-          grantCurrent() &&
+          contextCurrent() &&
           !signal.aborted &&
           !live.closing &&
           !live.turn?.cancelRequested &&
@@ -27227,7 +27266,6 @@ export class SessionManager {
             const now = scopeFor(node)
             return (
               node === currentChain[i] &&
-              workspaceKey(node) === workspaces[i] &&
               !node.closing &&
               now.routine === scopes[i]!.routine &&
               now.task === scopes[i]!.task &&
@@ -27545,7 +27583,7 @@ export class SessionManager {
     const baseOptions = approvalAsk
       ? approvalAsk.filteredOptions.filter(
           (option) =>
-            option.kind !== 'allow_always' &&
+            option.kind !== 'allow_always' && option.kind !== 'reject_always' &&
             ![
               KETTU_ALLOW_SESSION_OPTION_ID,
               KETTU_ALLOW_BOT_MCP_OPTION_ID,
@@ -27555,6 +27593,7 @@ export class SessionManager {
             ].includes(option.id),
         )
       : request.options
+    if (approvalAsk && !baseOptions.some(option => option.kind === 'allow_once' || option.kind === 'reject_once')) return 'cancelled'
     const isPlainToolRequest =
       !request.questions &&
       plan === null &&
@@ -27701,6 +27740,7 @@ export class SessionManager {
         harness: request.facts.harness,
         agentId: request.facts.agentId,
         mode: this.currentSessionMode(live),
+        fullAccessRedlineCoverage: live.thread.session.fullAccessRedlineCoverage ?? undefined,
         toolName: request.facts.rawToolName,
         effectKind: request.facts.effectKind,
         mcpServer: request.facts.mcp?.canonicalServer ?? null,
@@ -27956,6 +27996,7 @@ export class SessionManager {
         harness: pending.facts.harness,
         agentId: pending.facts.agentId,
         mode: this.currentSessionMode(live),
+        fullAccessRedlineCoverage: live.thread.session.fullAccessRedlineCoverage ?? undefined,
         toolName: pending.facts.rawToolName,
         effectKind: pending.facts.effectKind,
         mcpServer: pending.facts.mcp?.canonicalServer ?? null,
@@ -28289,10 +28330,10 @@ export class SessionManager {
           option,
         )
       }
-      const forwardedActor: 'user' | 'bot' | 'relay' =
-        actor === 'user' || actor === 'bot' || actor === 'relay' ? actor : 'bot'
+      if (actor !== 'user' && actor !== 'bot' && actor !== 'relay')
+        throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
       return this.deps
-        .botWorkRequestAnswered(sessionId, requestId, answer, device, forwardedActor)
+        .botWorkRequestAnswered(sessionId, requestId, answer, device, actor)
         .then((result) => {
           if (!result) return
           this.settleBotWorkRequestEntry(sessionId, requestId, result)
@@ -28584,7 +28625,7 @@ export class SessionManager {
     requestId: string,
     optionId: string,
     relay: PermissionRelay,
-  ): void {
+  ): void | Promise<void> {
     this.recordOf(sessionId)
     const live = this.live.get(sessionId)
     const workReq = live?.workRequests.get(requestId)
@@ -28617,7 +28658,7 @@ export class SessionManager {
         throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
       }
     }
-    this.respond(sessionId, requestId, { optionId }, undefined, relay, 'relay')
+    return this.respond(sessionId, requestId, { optionId }, undefined, relay, 'relay')
   }
 
   /**

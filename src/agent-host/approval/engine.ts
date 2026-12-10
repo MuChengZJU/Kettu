@@ -88,7 +88,6 @@ function pickAllowOnceOption(options: readonly PermissionOption[]): string | nul
 function pickRejectOnceOption(options: readonly PermissionOption[]): string | null {
   return (
     options.find((opt) => opt.kind === 'reject_once')?.id ??
-    options.find((opt) => opt.kind === 'reject_always')?.id ??
     null
   )
 }
@@ -229,6 +228,7 @@ export class ApprovalEngine {
         harness: input.facts.harness,
         agentId: input.facts.agentId,
         mode: input.ceiling.mode,
+        fullAccessRedlineCoverage: input.ceiling.fullAccessRedlineCoverage,
         toolName: input.facts.rawToolName,
         effectKind: input.facts.effectKind,
         mcpServer: input.facts.mcp?.canonicalServer ?? null,
@@ -277,6 +277,7 @@ export class ApprovalEngine {
           harness: input.facts.harness,
           agentId: input.facts.agentId,
           mode: input.ceiling.mode,
+        fullAccessRedlineCoverage: input.ceiling.fullAccessRedlineCoverage,
           toolName: input.facts.rawToolName,
           effectKind: input.facts.effectKind,
           mcpServer: input.facts.mcp?.canonicalServer ?? null,
@@ -337,6 +338,7 @@ export class ApprovalEngine {
           harness: input.facts.harness,
           agentId: input.facts.agentId,
           mode: input.ceiling.mode,
+        fullAccessRedlineCoverage: input.ceiling.fullAccessRedlineCoverage,
           toolName: input.facts.rawToolName,
           effectKind: input.facts.effectKind,
           mcpServer: input.facts.mcp?.canonicalServer ?? null,
@@ -395,6 +397,7 @@ export class ApprovalEngine {
           harness: input.facts.harness,
           agentId: input.facts.agentId,
           mode: input.ceiling.mode,
+        fullAccessRedlineCoverage: input.ceiling.fullAccessRedlineCoverage,
           toolName: input.facts.rawToolName,
           effectKind: input.facts.effectKind,
           mcpServer: input.facts.mcp?.canonicalServer ?? null,
@@ -482,6 +485,7 @@ export class ApprovalEngine {
         harness: facts.harness,
         agentId: facts.agentId,
         mode: input.ceiling.mode,
+        fullAccessRedlineCoverage: input.ceiling.fullAccessRedlineCoverage,
         toolName: facts.rawToolName,
         effectKind: facts.effectKind,
         mcpServer: facts.mcp?.canonicalServer ?? null,
@@ -614,6 +618,7 @@ export class ApprovalEngine {
       harness: input.facts.harness,
       agentId: input.facts.agentId,
       mode: input.ceiling.mode,
+        fullAccessRedlineCoverage: input.ceiling.fullAccessRedlineCoverage,
       toolName: input.facts.rawToolName,
       effectKind: input.facts.effectKind,
       mcpServer: input.facts.mcp?.canonicalServer ?? null,

@@ -2022,6 +2022,8 @@ export type BotRemoteCall =
   | { kind: 'read_work_requests'; hostId: string; sessionId: string }
   | {
       kind: 'respond_permission'
+      requireVerifiedActor?: boolean
+      actor?: 'user' | 'bot' | 'relay'
       hostId: string
       sessionId: string
       requestId: string

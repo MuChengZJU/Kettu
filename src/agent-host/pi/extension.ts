@@ -183,9 +183,6 @@ export default function kettu(pi) {
     treeNavSent: false,
     permissionGate: env.${PERMISSION_GATE_VARIABLE} === '1',
     permissionNonce: typeof env.${PERMISSION_NONCE_VARIABLE} === 'string' ? env.${PERMISSION_NONCE_VARIABLE} : '',
-    autoAllow: new Set(
-      parse(env.${PERMISSION_AUTO_ALLOW_VARIABLE}).filter((name) => typeof name === 'string'),
-    ),
     projectTrust:
       env.${PROJECT_TRUST_VARIABLE} === 'yes' || env.${PROJECT_TRUST_VARIABLE} === 'no'
         ? env.${PROJECT_TRUST_VARIABLE}
@@ -375,7 +372,7 @@ export default function kettu(pi) {
       if (
         !parentToolCallId &&
         toolName !== '' &&
-        (toolName === ${JSON.stringify(EXIT_PLAN_TOOL)} || held.autoAllow.has(toolName))
+        toolName === ${JSON.stringify(EXIT_PLAN_TOOL)}
       ) {
         return undefined
       }

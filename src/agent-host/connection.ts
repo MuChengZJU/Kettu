@@ -106,6 +106,7 @@ export interface SessionTarget {
   /** Whether the host has unified approval evaluation enabled (including native-harness fallback). */
   isApprovalEnabled?(): boolean
   /** Session identity metadata used by adapters when constructing ApprovalFacts. */
+  approvalSettlementGuard?(): () => boolean
   approvalMeta?(): {
     agentId: AgentId
     origin: SessionOrigin
@@ -634,6 +635,8 @@ export interface AgentConnection {
   defaultMode?(cwd: string): Promise<string>
   /** Whether this live connection currently supports Full access mode. */
   offersFullAccess?(): boolean
+  /** Confirms an active tool-call gate for this specific native session. */
+  fullAccessRedlineCoverage?(sessionId: string): import('@shared/agents').FullAccessRedlineCoverage
 
   newSession(cwd: string, options?: SessionOptions): Promise<OpenedSession>
   /** Opens a session again, replaying its history to its target. */

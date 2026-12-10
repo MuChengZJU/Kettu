@@ -1,6 +1,8 @@
 // The harnesses Kettu knows, so every list of them names the ids in one place, and the agents a
 // user picks to work with, each a harness with a configuration folder of its own.
 
+export type FullAccessRedlineCoverage = 'tool-gate' | 'reported-only' | 'uncovered'
+
 export type HarnessId =
   | 'claude-code'
   | 'codex'

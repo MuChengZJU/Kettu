@@ -747,6 +747,7 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
           return {
             entries: [
               { kind: 'agent', markdown: 'First reply' },
+              { kind: 'user', text: 'Follow up' },
               { kind: 'agent', markdown: '   ' },
               { kind: 'agent', markdown: 'Latest reply' },
             ],
@@ -853,6 +854,28 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
       op: 'read',
     })
     expect(rpcCalls.find((c) => c.method === 'bots.moveIn')?.payload).toEqual(sampleMoveBundle)
+  })
+
+  it('keeps managed projections open if the work host cannot verify actor', async () => {
+    const callHost = vi.fn()
+    const host = makeHost([SESSION_SCOPE_FEATURE])
+    const result = await handleBotRemoteCall({
+      call: {
+        kind: 'respond_permission',
+        hostId: host.id,
+        sessionId: 'work',
+        requestId: 'p',
+        actor: 'relay',
+        requireVerifiedActor: true,
+        answer: { optionId: 'once' },
+      },
+      hosts: [host],
+      openHostIds: new Set([host.id]),
+      getAccountContext: async () => ({ hostId: 'home', accessToken: null }),
+      callHost,
+    })
+    expect(result.ok).toBe(false)
+    expect(callHost).not.toHaveBeenCalled()
   })
 
   it('在旧版远端主机缺失新 RPC 时，send_session / archive_session / respond_permission 自动回退兼容方法', async () => {

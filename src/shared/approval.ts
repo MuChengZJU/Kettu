@@ -66,7 +66,15 @@ export interface WelcomeApprovalInfo {
   managedHarnesses: HarnessId[]
 }
 
-export const MANAGED_APPROVAL_HARNESSES: readonly HarnessId[] = ['pi', 'antigravity', 'deepseek']
+export const MANAGED_APPROVAL_HARNESSES: readonly HarnessId[] = [
+  'pi',
+  'antigravity',
+  'deepseek',
+  'codex',
+  'omp',
+  'claude-code',
+  'grok',
+]
 
 export const DEFAULT_APPROVAL_SETTINGS: ApprovalSettings = {
   smart: DEFAULT_SMART,

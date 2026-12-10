@@ -3948,7 +3948,12 @@ export function createValidators(platform: Platform): Validators {
       return { sessionId: sessionId(o), title: o.title === null ? null : string(o, 'title', 200) }
     },
     'sessions.toolMarkRead': session,
-    'sessions.toolRespondPermission': (params) => permissionResponseParams(params),
+    'sessions.toolRespondPermission': (params) => {
+      const { actor } = fields(params)
+      if (actor !== undefined && actor !== 'user' && actor !== 'bot' && actor !== 'relay')
+        throw invalidParams('Unknown work permission actor')
+      return { ...permissionResponseParams(params), ...(actor === undefined ? {} : { actor }) }
+    },
     'sessions.copyBotWork': session,
     'sessions.deleteBotWork': session,
     'sessions.botWorkDelivery': (params) => {

@@ -573,6 +573,7 @@ export interface BotSessionBridge {
     requestId: string,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
+    actor?: 'user' | 'bot' | 'relay',
   ): Promise<NonNullable<ToolEntry['permissionResult']>>
   /** Lists currently pending permission snapshots on a local Bot work session. */
   pendingWorkPermissions?(workSessionId: string): BotWorkPermissionSnapshot[]
@@ -815,7 +816,13 @@ interface BotRequestReworkSnapshot {
   hadFolderReported: boolean
   hadPendingReport: boolean
   heldAnswer:
-    { requestId: string; answer: BotWorkPermissionAnswer; device?: FromDevice } | undefined
+    | {
+        requestId: string
+        answer: BotWorkPermissionAnswer
+        actor: 'user' | 'bot' | 'relay'
+        device?: FromDevice
+      }
+    | undefined
   rearmedUpdatedAt: number
   rearmedDelivery: BotRequest['delivery']
 }
@@ -1434,7 +1441,12 @@ export class BotManager {
   /** Answers given to work that gave its slot up, held until it has a slot again, by request ID. */
   private readonly heldAnswers = new Map<
     string,
-    { requestId: string; answer: BotWorkPermissionAnswer; device?: FromDevice }
+    {
+      requestId: string
+      answer: BotWorkPermissionAnswer
+      actor: 'user' | 'bot' | 'relay'
+      device?: FromDevice
+    }
   >()
   /** Bot memories outside sessions proposed, per Bot, until the user answers them. */
   private readonly memoryProposals = new WatchedMap<string, BotMemoryProposal[]>(() =>
@@ -3096,7 +3108,12 @@ export class BotManager {
       this.emitRequest(request)
       await this.emitBotChanged(this.bots.get(bot.id) ?? bot)
       try {
-        const result = await this.forwardWorkPermissionAnswer(tracked, held.answer, held.device)
+        const result = await this.forwardWorkPermissionAnswer(
+          tracked,
+          held.answer,
+          held.device,
+          held.actor,
+        )
         await this.onWorkPermissionSettled(tracked.workSessionId, held.requestId, result)
       } catch (error) {
         this.deps.log(
@@ -4592,7 +4609,11 @@ export class BotManager {
             rawInput: snapshot.rawInput,
           }))
         : null
-    if (mcpTarget && hasBotMcpToolGrant(bot.grants, mcpTarget.server, mcpTarget.tool)) {
+    if (
+      snapshot.permission.policyVersion === undefined &&
+      mcpTarget &&
+      hasBotMcpToolGrant(bot.grants, mcpTarget.server, mcpTarget.tool)
+    ) {
       const allowOnce = snapshot.permission.options.find((o) => o.kind === 'allow_once')
       if (allowOnce) {
         this.workPermissions.set(key, tracked)
@@ -4616,6 +4637,7 @@ export class BotManager {
 
     const rounds = this.unattendedRounds.get(bot.id) ?? 0
     if (
+      snapshot.permission.manualOnce ||
       bot.paused ||
       (bot.limits.maxUnattendedRounds !== null && rounds >= bot.limits.maxUnattendedRounds)
     ) {
@@ -4757,7 +4779,12 @@ export class BotManager {
   /** 按权限 requestId 查询是否已有因槽位暂满而暂存的用户审批答案。 */
   private findHeldAnswerByRequestId(
     requestId: string,
-  ): { requestId: string; answer: BotWorkPermissionAnswer; device?: FromDevice } | null {
+  ): {
+    requestId: string
+    answer: BotWorkPermissionAnswer
+    actor: 'user' | 'bot' | 'relay'
+    device?: FromDevice
+  } | null {
     for (const held of this.heldAnswers.values()) {
       if (held.requestId === requestId) return held
     }
@@ -4777,6 +4804,7 @@ export class BotManager {
     tracked: TrackedWorkPermission,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
+    actor: 'user' | 'bot' | 'relay' = 'user',
   ): Promise<NonNullable<ToolEntry['permissionResult']>> {
     const requestId = tracked.snapshot.requestId
     const bot = this.bots.get(tracked.botId)
@@ -4792,8 +4820,8 @@ export class BotManager {
         if (!opt) {
           throw invalidParams(`${answer.optionId} is not an option of request ${requestId}`)
         }
-        if (answer.optionId === KETTU_ALLOW_BOT_MCP_OPTION_ID) {
-          await this.persistBotMcpGrantFromWorkSnapshot(tracked)
+        if (answer.optionId === KETTU_ALLOW_BOT_MCP_OPTION_ID && actor !== 'user') {
+          throw new HostError('restricted', t('session.botWork.cannotSelfApprove'))
         }
         const result: NonNullable<ToolEntry['permissionResult']> = {
           optionId: answer.optionId,
@@ -4801,8 +4829,12 @@ export class BotManager {
           ...(answer.note ? { note: answer.note } : {}),
           ...(device ? { device } : {}),
         }
-        this.heldAnswers.set(req.id, { requestId, answer, ...(device ? { device } : {}) })
-        if (tracked.state === 'escalated' && tracked.escalatedSessionId) {
+        this.heldAnswers.set(req.id, { requestId, answer, actor, ...(device ? { device } : {}) })
+        if (
+          tracked.snapshot.permission.policyVersion === undefined &&
+          tracked.state === 'escalated' &&
+          tracked.escalatedSessionId
+        ) {
           this.deps.sessions.settleBotWorkRequestEntry?.(
             tracked.escalatedSessionId,
             requestId,
@@ -4819,14 +4851,7 @@ export class BotManager {
       await this.persistRequests()
       this.emitRequest(req)
     }
-    if (
-      'optionId' in answer &&
-      answer.optionId === KETTU_ALLOW_BOT_MCP_OPTION_ID &&
-      tracked.targetHostId !== null
-    ) {
-      await this.persistBotMcpGrantFromWorkSnapshot(tracked)
-    }
-    const result = await this.forwardWorkPermissionAnswer(tracked, answer, device)
+    const result = await this.forwardWorkPermissionAnswer(tracked, answer, device, actor)
     await this.onWorkPermissionSettled(tracked.workSessionId, requestId, result)
     return result
   }
@@ -4837,7 +4862,8 @@ export class BotManager {
     requestId: string,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
-  ): Promise<NonNullable<ToolEntry['permissionResult']>> {
+    actor: 'user' | 'bot' | 'relay' = 'user',
+  ): Promise<NonNullable<ToolEntry['permissionResult']> | null> {
     if (this.answeringWorkPermissions.has(requestId)) {
       throw this.alreadyAnsweredError(this.answeringWorkPermissions.get(requestId) ?? null)
     }
@@ -4851,7 +4877,11 @@ export class BotManager {
         if (held) throw this.alreadyAnsweredError(held.device ?? null)
         throw notFound(t('session.waiting.permission.gone'))
       }
-      return await this.answerTrackedPermission(tracked, answer, device)
+      const result = await this.answerTrackedPermission(tracked, answer, device, actor)
+      return tracked.snapshot.permission.policyVersion !== undefined &&
+        this.findHeldAnswerByRequestId(requestId)
+        ? null
+        : result
     } finally {
       this.answeringWorkPermissions.delete(requestId)
     }
@@ -5086,6 +5116,7 @@ export class BotManager {
     tracked: TrackedWorkPermission,
     answer: BotWorkPermissionAnswer,
     device?: FromDevice,
+    actor: 'user' | 'bot' | 'relay' = 'bot',
   ): Promise<NonNullable<ToolEntry['permissionResult']>> {
     if (tracked.targetHostId === null) {
       if (!this.deps.sessions.respondWorkPermission) {
@@ -5096,6 +5127,7 @@ export class BotManager {
         tracked.snapshot.requestId,
         answer,
         device,
+        actor,
       )
     }
     const res = await this.callRemote({
@@ -5104,14 +5136,30 @@ export class BotManager {
       sessionId: tracked.workSessionId,
       requestId: tracked.snapshot.requestId,
       answer,
+      actor,
+      ...(tracked.snapshot.permission.policyVersion !== undefined
+        ? { requireVerifiedActor: true }
+        : {}),
     })
     if (!res.ok) {
       throw new HostError('unavailable', res.message)
     }
     if (res.data && typeof res.data === 'object' && 'permissionResult' in res.data) {
-      return (res.data as { permissionResult: NonNullable<ToolEntry['permissionResult']> })
+      const result = (res.data as { permissionResult: NonNullable<ToolEntry['permissionResult']> })
         .permissionResult
+      if (
+        actor === 'user' &&
+        'optionId' in answer &&
+        answer.optionId === KETTU_ALLOW_BOT_MCP_OPTION_ID &&
+        typeof result === 'object' &&
+        result?.optionId === answer.optionId &&
+        result.kind === 'allow_always'
+      )
+        await this.persistBotMcpGrantFromWorkSnapshot(tracked)
+      return result
     }
+    if (tracked.snapshot.permission.policyVersion !== undefined)
+      throw new HostError('unavailable', 'Missing work-side permission result')
     if ('optionId' in answer) {
       const opt = tracked.snapshot.permission.options.find((o) => o.id === answer.optionId)
       return {

@@ -2,6 +2,9 @@
 // and dual-stack v1/v2 negotiation.
 
 import path from 'node:path'
+import os from 'node:os'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createSessionGate } from '../../approval/session-gate-fixture'
 import { pathToFileURL } from 'node:url'
 import { agent as v1Agent, methods as v1Methods } from '@agentclientprotocol/sdk/unstable'
 import {
@@ -792,6 +795,69 @@ describe('ACP v2 connection end-to-end', () => {
     })
     conn.close()
   })
+
+  it.each([false, true])(
+    'decides and replies once on the v2 wire (sticky only: %s)',
+    async (sticky) => {
+      let send!: () => Promise<unknown>
+      const app = v2Agent({ name: 'permissions' })
+        .onConnect((peer) => {
+          send = () =>
+            peer.client.request(v2Methods.client.session.requestPermission, {
+              sessionId: 'wire',
+              title: 'git status',
+              subject: { type: 'command', command: 'git status', cwd: '/repo' },
+              options: sticky
+                ? [{ optionId: 'always', kind: 'allow_always', name: 'Always' }]
+                : [{ optionId: 'once', kind: 'allow_once', name: 'Once' }],
+            })
+        })
+        .onRequest(v2Methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: 'permissions', version: '1' },
+          capabilities: {},
+        }))
+        .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 'wire' }))
+      const { hooks, traffic } = makeHooks({ agentId: 'omp' })
+      const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+      const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-v2-gate-'))
+      const host = createSessionGate(dir)
+      try {
+        await conn.initialize('1.0')
+        await conn.newSession(dir, { approvalManaged: true })
+        await host.sessions.load()
+        await host.sessions.create({
+          agentId: 'omp',
+          projectPath: dir,
+          prompt: [{ type: 'text', text: 'inspect' }],
+        })
+        await vi.waitFor(() => expect(host.getTarget()).toBeTruthy())
+        conn.register('wire', host.getTarget()!)
+        const evaluate = vi.spyOn(host.engine, 'evaluate')
+        const result = await send()
+        expect(evaluate).toHaveBeenCalledTimes(1)
+        expect(result).toEqual({
+          outcome: sticky ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: 'once' },
+        })
+        expect(
+          traffic.filter(
+            (row) =>
+              row.direction === 'out' &&
+              row.message &&
+              typeof row.message === 'object' &&
+              'result' in row.message &&
+              (row.message.result as { outcome?: unknown })?.outcome,
+          ),
+        ).toHaveLength(1)
+      } finally {
+        conn.close()
+        host.endTurn()
+        host.sessions.shutdown()
+        await host.sessions.flush()
+        await rm(dir, { recursive: true, force: true })
+      }
+    },
+  )
 
   it('在 ACP v2 隐藏侧聊（collectors）中自动放行只读工具、对写/命令/无 subject 返回 reject_once，未知会话仍返回 cancelled (#4725)', async () => {
     const logs: { level: string; message: string }[] = []

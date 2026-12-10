@@ -1,8 +1,10 @@
+import { respondRemoteBotPermission } from '../../main/bot-remote-dispatch'
+import { createValidators } from '../validate'
+import { createSessionGate } from './session-gate-fixture'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { SessionSummary } from '@shared/agent-host'
 import { DEFAULT_APPROVAL_SETTINGS } from '@shared/approval'
 import {
   KETTU_ALLOW_FINE_SESSION_OPTION_ID,
@@ -13,19 +15,11 @@ import {
   isThreadEntry,
   type BotWorkRequestEntry,
   type PermissionOption,
-  type StopReason,
   type ToolEntry,
 } from '@shared/thread'
-import type { AgentManager } from '../agents'
-import type { PermissionRequest, SessionTarget } from '../connection'
-import { Diagnostics } from '../diagnostics'
-import type { Projects } from '../projects'
-import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
-import { returnedFile, sessionsFile } from '../storage'
-import { ApprovalAuditLog } from './audit'
+import type { PermissionRequest } from '../connection'
+import type { SessionManager } from '../sessions'
 import { DecisionCoordinator } from './decision-coordinator'
-import { ApprovalEngine } from './engine'
 import { buildApprovalFacts } from './facts'
 
 const OPTIONS_WITH_ALWAYS: PermissionOption[] = [
@@ -37,13 +31,11 @@ const OPTIONS_WITH_ALWAYS: PermissionOption[] = [
 describe('SessionManager unified approval gates', () => {
   let tmpDir: string
   let projectDir: string
-  let auditDir: string
   const managers: SessionManager[] = []
 
   beforeEach(async () => {
     tmpDir = await mkdtemp(path.join(tmpdir(), 'kettu-approval-gate-'))
     projectDir = path.join(tmpDir, 'project')
-    auditDir = path.join(tmpDir, 'approval-audit')
     await mkdir(projectDir, { recursive: true })
   })
 
@@ -56,83 +48,9 @@ describe('SessionManager unified approval gates', () => {
   })
 
   function createHarness(coordinator?: DecisionCoordinator) {
-    let target: SessionTarget | null = null
-    const summaries: SessionSummary[] = []
-    let endTurn!: () => void
-    const turnHeld = new Promise<void>((resolve) => {
-      endTurn = resolve
-    })
-    const audit = new ApprovalAuditLog({ dirPath: auditDir })
-    const engine = new ApprovalEngine({ settings: DEFAULT_APPROVAL_SETTINGS, audit, coordinator })
-    const connection = {
-      isClosed: false,
-      closed: new Promise<void>(() => {}),
-      register: (_acpId: string, t: SessionTarget) => {
-        target = t
-      },
-      unregister: () => {},
-      newSession: async () => ({ sessionId: 'pi-sess-1', config: [], commands: [] }),
-      loadSession: async () => ({ config: [], commands: [] }),
-      prompt: async () => {
-        await turnHeld
-        return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
-      },
-      cancel: async () => {},
-      closeSession: async () => {},
-    }
-    const runtime = {
-      agentId: 'pi' as const,
-      init: {
-        capabilities: {
-          loadSession: true,
-          closeSession: true,
-          prompt: { image: false, audio: false, embeddedContext: false },
-        },
-      },
-      connection,
-    }
-    const sessions = new SessionManager({
-      platform: 'linux',
-      userDataPath: tmpDir,
-      approvalEngine: engine,
-      approvalAudit: audit,
-      agents: {
-        has: () => true,
-        assertEnabled: () => {},
-        runningConfig: () => null,
-        sessionsChanged: () => {},
-        restoreConfig: (_agentId: string, config: unknown[]) => config,
-        status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
-        whileOpening: (_agentId: string, start: Promise<unknown>) => start,
-        runtime: () => runtime,
-        ensureReady: async () => runtime,
-        name: () => 'Pi',
-        signedIn: () => {},
-        authRequired: () => {},
-        hasContext: () => false,
-        refreshLimits: async () => {},
-      } as unknown as AgentManager,
-      projects: {
-        list: () => [],
-        resolveDirectory: async (folder: string) => folder,
-        add: async () => {},
-      } as unknown as Projects,
-      scratch: { contains: () => false } as unknown as ScratchFolders,
-      file: sessionsFile(tmpDir, () => {}),
-      returned: returnedFile(tmpDir, () => {}),
-      portOpen: () => false,
-      threads: null,
-      reportsDir: path.join(tmpDir, 'reports'),
-      diagnostics: new Diagnostics(),
-      git: () => null,
-      events: new Proxy({} as SessionEvents, {
-        get: (_target, name) =>
-          name === 'summary' ? (summary: SessionSummary) => summaries.push(summary) : () => {},
-      }),
-      settings: () => ({ startModes: {}, approval: DEFAULT_APPROVAL_SETTINGS }) as never,
-    })
-    managers.push(sessions)
-    return { sessions, audit, engine, getTarget: () => target, endTurn, summaries }
+    const harness = createSessionGate(tmpDir, coordinator)
+    managers.push(harness.sessions)
+    return harness
   }
 
   function makeToolRequest(
@@ -158,6 +76,185 @@ describe('SessionManager unified approval gates', () => {
       output: { patches: [{ op: 'entry.add', entry }], effects: [] },
     }
   }
+
+  it('publishes uncovered for a full-access connection without a reporting gate', async () => {
+    const { sessions, getTarget, endTurn } = createHarness()
+    await sessions.load()
+    const { id } = await sessions.create({
+      agentId: 'pi',
+      projectPath: projectDir,
+      prompt: [{ type: 'text', text: 'inspect' }],
+    })
+    await vi.waitFor(() => expect(getTarget()).toBeTruthy())
+    getTarget()!.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            config: [
+              {
+                id: 'mode',
+                name: 'Mode',
+                category: 'mode',
+                type: 'select',
+                value: 'full-access',
+                choices: [{ value: 'full-access', name: 'Full access' }],
+              },
+            ],
+          },
+        },
+      ],
+      effects: [],
+    })
+    expect((await sessions.snapshot(id)).session.fullAccessRedlineCoverage).toBe('uncovered')
+    endTurn()
+  })
+
+  it.each(['relay', 'batch_session_gate'] as const)(
+    'settles an engine ask once from %s',
+    async (actor) => {
+      const work = createHarness()
+      await work.sessions.load()
+      const opened =
+        actor === 'batch_session_gate'
+          ? await work.sessions.createStep({
+              agentId: 'pi',
+              projectPath: projectDir,
+              title: 'Batch step',
+              worktree: null,
+              prepare: false,
+              options: {},
+              prompt: 'inspect',
+              task: { taskId: 'task', stepId: 'step', roundId: 'round' },
+            })
+          : await work.sessions.create({
+              agentId: 'pi',
+              projectPath: projectDir,
+              prompt: [{ type: 'text', text: 'inspect' }],
+            })
+      await vi.waitFor(() => expect(work.getTarget()).toBeTruthy())
+      let batchTrigger: string | undefined
+      if (actor === 'batch_session_gate') {
+        work.engine.updateSettings({ ...work.engine.getSettings(), enabled: false })
+        const trigger = makeToolRequest('session-gate', 'Read file', 'read')
+        void work.getTarget()!.requestPermission(
+          {
+            ...trigger,
+            options: trigger.options.filter((o) => o.kind !== 'allow_always'),
+          },
+          new AbortController().signal,
+        )
+        batchTrigger = await vi.waitFor(async () => {
+          const card = (await work.sessions.snapshot(opened.id)).entries.find(
+            (e) => e.id === 'session-gate',
+          )
+          if (
+            card?.kind !== 'tool' ||
+            !card.permission?.options.some((o) => o.id === KETTU_ALLOW_SESSION_OPTION_ID)
+          )
+            throw new Error('Waiting for a session gate option')
+          return card.permission.requestId
+        })
+        work.engine.updateSettings({ ...work.engine.getSettings(), enabled: true })
+      }
+      const req = makeToolRequest('pending', 'bash', 'execute')
+      const facts = await buildApprovalFacts({
+        harness: 'pi',
+        agentId: 'pi',
+        origin: 'user',
+        sessionId: opened.id,
+        toolCallId: req.toolCallId,
+        rawToolName: 'bash',
+        effectKind: 'execute',
+        cwd: projectDir,
+        commands: ['npm publish'],
+      })
+      const result = work
+        .getTarget()!
+        .requestPermission({ ...req, facts }, new AbortController().signal)
+      const permission = await vi.waitFor(async () => {
+        const entry = (await work.sessions.snapshot(opened.id)).entries.find(
+          (e) => e.id === 'pending',
+        )
+        if (entry?.kind !== 'tool' || !entry.permission) throw new Error('Waiting for engine ask')
+        return entry.permission
+      })
+      const rid = permission.requestId
+      if (actor === 'relay') {
+        const mainDir = path.join(tmpDir, 'main')
+        await mkdir(mainDir)
+        const main = createSessionGate(mainDir, undefined, {
+          botWorkRequestAnswered: async (_sid, requestId, answer, _device, source) => {
+            const response = await respondRemoteBotPermission({
+              call: {
+                kind: 'respond_permission',
+                hostId: 'work',
+                sessionId: opened.id,
+                requestId,
+                answer,
+                actor: source,
+              },
+              callHost: async (_host, method, payload) => {
+                expect(method).toBe('sessions.toolRespondPermission')
+                const wire = createValidators('linux')['sessions.toolRespondPermission'](payload)
+                expect(wire.actor).toBe('relay')
+                return {
+                  permissionResult: await work.sessions.respondFromBot(
+                    wire.sessionId,
+                    wire.requestId,
+                    { optionId: wire.optionId! },
+                    undefined,
+                    wire.actor,
+                  ),
+                }
+              },
+            })
+            if (!response.ok) throw new Error(response.message)
+            return (
+              response.data as { permissionResult: NonNullable<ToolEntry['permissionResult']> }
+            ).permissionResult
+          },
+        })
+        managers.push(main.sessions)
+        await main.sessions.load()
+        const chat = await main.sessions.create({
+          agentId: 'pi',
+          projectPath: projectDir,
+          prompt: [{ type: 'text', text: 'review' }],
+        })
+        await main.sessions.addBotWorkRequestEntry(chat.id, {
+          kind: 'bot_work_request',
+          workSessionId: opened.id,
+          workSessionTitle: 'Work',
+          workAgentId: 'pi',
+          workHostId: 'work',
+          workHostName: 'Work',
+          toolTitle: 'bash',
+          toolKind: 'execute',
+          locations: [],
+          permission,
+          permissionResult: null,
+        })
+        await main.sessions.relayPermission(chat.id, rid, 'allow-once', {
+          pluginId: 'chat', plugin: 'chat', from: 'channel',
+        })
+        expect(() => main.sessions.respond(chat.id, rid, { optionId: 'allow-once' })).toThrow()
+        main.endTurn()
+      } else {
+        const answer = { optionId: KETTU_ALLOW_SESSION_OPTION_ID }
+        await work.sessions.respond(opened.id, batchTrigger!, answer)
+        expect(() => work.sessions.respond(opened.id, batchTrigger!, answer)).toThrow()
+      }
+      await expect(result).resolves.toEqual({ optionId: 'allow-once' })
+      expect(() => work.sessions.respond(opened.id, rid, { optionId: 'allow-once' })).toThrow()
+      const rows = (await work.audit.readRecent(10)).filter((row) => row.requestId === rid)
+      expect(rows.filter((row) => row.stage === 'pending_approval')).toHaveLength(1)
+      expect(rows.filter((row) => row.stage === 'manual_approved').map((row) => row.actor)).toEqual(
+        [actor],
+      )
+      work.endTurn()
+    },
+  )
 
   it.each(['allow-once', 'reject-once'])(
     'lets a relay settle an ordinary command with %s only',

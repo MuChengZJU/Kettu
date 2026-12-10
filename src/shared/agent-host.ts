@@ -2884,6 +2884,7 @@ export interface HostContract {
   /** Internal Bot RPC forwarding a Bot or escalated user decision back to a remote work session. */
   'sessions.toolRespondPermission': {
     params: {
+      actor?: 'user' | 'bot' | 'relay'
       sessionId: string
       requestId: string
       optionId?: string

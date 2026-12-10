@@ -25,7 +25,7 @@ import type { Platform } from '@shared/platform'
 import { isPortError } from '@shared/port-rpc'
 import type { PathCompletion } from '@shared/remote/host-admin'
 import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
-import { SESSION_SCOPE_FEATURE } from '@shared/remote/protocol'
+import { SESSION_SCOPE_FEATURE, WORK_PERMISSION_ACTOR_FEATURE } from '@shared/remote/protocol'
 import type { SessionSnapshot } from '@shared/thread'
 
 export type BotDispatchRemoteCall = Extract<BotRemoteCall, { kind: 'dispatch_session' }>
@@ -444,7 +444,7 @@ export async function readRemoteBotWorkRequests(params: {
   const res = (await callHost(call.hostId, 'sessions.requests', {
     sessionId: call.sessionId,
   })) as { entries?: unknown[] }
-  return { ok: true, data: Array.isArray(res?.entries) ? res.entries : [] }
+  return { ok: true, data: Array.isArray(res) ? res : Array.isArray(res?.entries) ? res.entries : [] }
 }
 
 /** Answers a pending permission request on a remote Bot work session. */
@@ -457,13 +457,17 @@ export async function respondRemoteBotPermission(params: {
     sessionId: call.sessionId,
     requestId: call.requestId,
     ...call.answer,
+    ...(call.actor ? { actor: call.actor } : {}),
   }
   try {
     const res = await callHost(call.hostId, 'sessions.toolRespondPermission', payload)
     return { ok: true, data: res }
   } catch (error) {
     if (!isUnknownRemoteMethod(error)) throw error
-    await callHost(call.hostId, 'permissions.respond', payload)
+    if (call.requireVerifiedActor || (call.actor && call.actor !== 'user')) throw error
+    await callHost(call.hostId, 'permissions.respond', {
+      sessionId: call.sessionId, requestId: call.requestId, ...call.answer,
+    })
     return { ok: true, data: null }
   }
 }
@@ -620,8 +624,12 @@ export async function handleBotRemoteCall(params: {
         return await readRemoteBotSessionState({ call, callHost })
       case 'read_work_requests':
         return await readRemoteBotWorkRequests({ call, callHost })
-      case 'respond_permission':
+      case 'respond_permission': {
+        const peer = hosts.find(host => host.id === call.hostId)?.connection
+        if (call.requireVerifiedActor && (peer?.state !== 'online' || !peer.features?.includes(WORK_PERMISSION_ACTOR_FEATURE)))
+          return { ok: false, code: 'failed', message: 'The work host cannot verify the permission responder.' }
         return await respondRemoteBotPermission({ call, callHost })
+      }
       case 'work_delivery':
         return await remoteBotWorkDelivery({ call, callHost })
       case 'copy_work_session':

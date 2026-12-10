@@ -1968,6 +1968,21 @@ describe("agy's full access", () => {
     connection.close()
   })
 
+  it('keeps the agy reporting process in managed full access on open, resume and fork', async () => {
+    const agy = flaggedAgy('1.5.25', '--dangerously-skip-permissions')
+    const { connection, sent } = agy
+    await connection.initialize('1.0')
+    const options = { approvalManaged: true, fullAccess: true }
+    const main = await connection.newSession('/repo', options)
+    const resumed = await connection.resumeSession(main.sessionId, '/repo', options)
+    const fork = await connection.forkSession(main.sessionId, '/repo', options)
+    expect([main, resumed, fork].map((s) => valueOf(s.config, 'mode'))).toEqual([FULL, FULL, FULL])
+    expect(agy.methods()).toEqual(['new', 'resume', 'fork'])
+    for (const packet of sent)
+      expect(packet.params._meta ?? {}).not.toHaveProperty(['sh.kettu/session-flag'])
+    connection.close()
+  })
+
   it('resumes a session directly with full access when requested', async () => {
     const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
     const { connection, sent } = agy

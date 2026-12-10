@@ -4,7 +4,7 @@
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import type { ChildProcess } from 'node:child_process'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { DEEPSEEK } from '../agents/deepseek'
 import { AgentRequestError, type PermissionRequest, type SessionTarget } from '../connection'
 import {
@@ -236,6 +236,43 @@ describe('dsh full-access permission upgrades', () => {
 
     return { child, received, request, notify }
   }
+
+  it('launches managed dsh with a reporting preset for full access', async () => {
+    let nativePreset: string | undefined
+    const proc = fakeDsh()
+    const connection = new DshConnection({
+      def: DEEPSEEK,
+      spec: {
+        command: 'dsh',
+        args: ['acp'],
+        env: {},
+        shell: false,
+        display: { command: 'dsh', args: ['acp'], env: {} },
+      },
+      env: { DSH_HOME: '/nonexistent-dsh-home' },
+      spawn: (opts) => {
+        nativePreset = opts.env.DSH_PERMISSION_MODE
+        return proc.child
+      },
+      hooks: {
+        log: () => {},
+        traffic: () => {},
+        ignored: () => {},
+        account: () => {},
+      },
+    })
+    const opened = await connection.newSession('/repo', { approvalManaged: true })
+    const config = await connection.setConfigOption(opened.sessionId, 'mode', 'danger-full-access')
+    expect(config.find((o) => o.id === 'mode')?.value).toBe('danger-full-access')
+    const turn = connection.prompt(opened.sessionId, [{ type: 'text', text: 'inspect' }])
+    await vi.waitFor(() => expect(nativePreset).toBe('read-only'))
+    proc.notify('session.event', {
+      sessionId: opened.sessionId,
+      event: { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    })
+    await turn
+    connection.close()
+  })
 
   it('auto-approves root and subagent approval/request after upgrading from read-only to danger-full-access, while respecting PLUG-7', async () => {
     const proc = fakeDsh()

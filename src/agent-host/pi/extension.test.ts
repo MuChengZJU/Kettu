@@ -301,7 +301,7 @@ describe("Kettu's extension for Pi", () => {
       },
     }
 
-    // Top-level auto-allowed Kettu MCP tool and tool_search pass without prompting.
+    // The host decides even formerly exempt calls so live policy changes take effect.
     expect(
       await toolHandlers[0]!(
         { toolCallId: 'c1', toolName: 'mcp__kettu__report_step', input: {} },
@@ -314,7 +314,19 @@ describe("Kettu's extension for Pi", () => {
         ctx,
       ),
     ).toBeUndefined()
-    expect(confirms).toEqual([])
+    expect(confirms.map(([, payload]) => JSON.parse(payload).toolName)).toEqual([
+      'mcp__kettu__report_step',
+      'tool_search',
+    ])
+    confirms.length = 0
+
+    // Enabling host policy in the same process takes effect on the next formerly exempt call.
+    nextDecision = false
+    expect(
+      await toolHandlers[0]!({ toolCallId: 'hot', toolName: 'tool_search', input: {} }, ctx),
+    ).toMatchObject({ block: true })
+    expect(confirms).toHaveLength(1)
+    confirms.length = 0
 
     // Nested calls NEVER auto-allow even if the tool name matches.
     nextDecision = false

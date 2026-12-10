@@ -16,6 +16,7 @@ import {
   type ThreadEntry,
   type ThreadState,
 } from '@shared/thread'
+import { createSessionGate } from '../approval/session-gate-fixture'
 import { PI } from '../agents/pi'
 import {
   AgentRequestError,
@@ -1986,6 +1987,101 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
       }),
     )
     expect((await running).stopReason).toBe('cancelled')
+    await connection.closeSession(opened.sessionId)
+  })
+
+  it.each(['version', 'identity', 'scope'] as const)(
+    'cancels a late Pi allow after %s changes',
+    async (change) => {
+      const { connection, spawned, cwd } = await connect({ version: '1.8.0' })
+      const host = createSessionGate(await tempDir())
+      try {
+        await host.sessions.load()
+        const { id } = await host.sessions.create({
+          agentId: 'pi',
+          projectPath: cwd,
+          prompt: [{ type: 'text', text: 'inspect' }],
+        })
+        await vi.waitFor(() => expect(host.getTarget()).toBeTruthy())
+        const target = host.getTarget()!
+        const opened = await connection.newSession(cwd, { approvalManaged: true })
+        connection.register(opened.sessionId, target)
+        const original = target.requestPermission
+        let release!: () => void
+        target.requestPermission = async (req, signal) => {
+          const answer = await original(req, signal)
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+          return answer
+        }
+        const pi = spawned[0]!
+        pi.send({
+          type: 'extension_ui_request',
+          id: 'late',
+          method: 'confirm',
+          title: PERMISSION_TITLE,
+          message: JSON.stringify({
+            nonce: pi.options.env[PERMISSION_NONCE_VARIABLE],
+            toolCallId: 'c',
+            toolName: 'bash',
+            input: { command: 'git status' },
+            parentToolCallId: null,
+          }),
+        })
+        await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+        const live = host.sessions['live'].get(id)!
+        if (change === 'identity') live.record.agentId = 'codex'
+        else if (change === 'scope') live.record.projectPath = path.join(cwd, 'other')
+        else host.engine.updateSettings({ ...host.engine.getSettings(), forceManualAll: true })
+        release()
+        await vi.waitFor(() =>
+          expect(pi.sent('extension_ui_response')).toEqual([
+            { type: 'extension_ui_response', id: 'late', cancelled: true },
+          ]),
+        )
+        await connection.closeSession(opened.sessionId)
+      } finally {
+        host.endTurn()
+        host.sessions.shutdown()
+        await host.sessions.flush()
+      }
+    },
+  )
+
+  it('cancels one managed RPC when a late allow races a mode recheck', async () => {
+    const { connection, spawned, cwd } = await connect({ version: '1.8.0' })
+    const opened = await connection.newSession(cwd, { approvalManaged: true })
+    const pi = spawned[0]!
+    let finish!: (answer: PermissionAnswer) => void
+    const seen = watch(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        }),
+    )
+    connection.register(opened.sessionId, seen.target)
+    pi.send({
+      type: 'extension_ui_request',
+      id: 'managed-race',
+      method: 'confirm',
+      title: PERMISSION_TITLE,
+      message: JSON.stringify({
+        nonce: pi.options.env[PERMISSION_NONCE_VARIABLE],
+        toolCallId: 'c',
+        toolName: 'bash',
+        input: { command: 'npm publish' },
+        parentToolCallId: null,
+      }),
+    })
+    await vi.waitFor(() => expect(seen.asked).toHaveLength(1))
+    await connection.setConfigOption(opened.sessionId, 'mode', 'full-access')
+    finish({ optionId: 'allow' })
+    await vi.waitFor(() =>
+      expect(pi.sent('extension_ui_response')).toEqual([
+        { type: 'extension_ui_response', id: 'managed-race', cancelled: true },
+      ]),
+    )
     await connection.closeSession(opened.sessionId)
   })
 

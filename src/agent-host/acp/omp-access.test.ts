@@ -10,7 +10,11 @@ import {
   type SessionUpdate,
   type ToolCallUpdate,
 } from '@agentclientprotocol/sdk/unstable'
-import { describe, expect, it } from 'vitest'
+import { mkdtemp, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { createSessionGate } from '../approval/session-gate-fixture'
+import { vi, describe, expect, it } from 'vitest'
 import {
   applyPatches,
   threadFromSnapshot,
@@ -225,8 +229,12 @@ function connectOmp(opts: MockOmpOptions = {}) {
       },
     )
 
+  const replies: unknown[] = []
   const hooks: ConnectionHooks = {
-    traffic: () => {},
+    traffic: (direction, message) => {
+      if (direction === 'out' && message && typeof message === 'object' && 'result' in message)
+        replies.push(message.result)
+    },
     account: () => {},
     ignored: () => {},
     log: () => {},
@@ -241,17 +249,18 @@ function connectOmp(opts: MockOmpOptions = {}) {
 
   return {
     connection,
+    replies,
     setModes,
     setConfigs,
     steered,
     clientCapabilities: () => initCapabilities,
     sendUpdate: (sessionId: string, update: SessionUpdate) =>
       agentCtx!.notify(methods.client.session.update, { sessionId, update }),
-    askPermission: (sessionId: string, toolCall: ToolCallUpdate) =>
+    askPermission: (sessionId: string, toolCall: ToolCallUpdate, options = OMP_ACP_OPTIONS) =>
       agentCtx!.request(methods.client.session.requestPermission, {
         sessionId,
         toolCall,
-        options: OMP_ACP_OPTIONS,
+        options,
       }),
     sendElicitation: (params: Record<string, unknown>): Promise<CreateElicitationResponse> =>
       agentCtx!.request(methods.client.elicitation.create, params as never),
@@ -533,6 +542,52 @@ describe('OMP permission helpers', () => {
 })
 
 describe('AcpConnection OMP managed permission modes and elicitations', () => {
+  it.each([false, true])('submits a managed OMP request once (sticky only: %s)', async (sticky) => {
+    const omp = connectOmp()
+    await omp.connection.initialize('0.1.0')
+    const opened = await omp.connection.newSession('/workspace/app', { approvalManaged: true })
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-omp-gate-'))
+    const host = createSessionGate(dir)
+    try {
+      await host.sessions.load()
+      await host.sessions.create({
+        agentId: 'omp',
+        projectPath: dir,
+        prompt: [{ type: 'text', text: 'inspect' }],
+      })
+      await vi.waitFor(() => expect(host.getTarget()).toBeTruthy())
+      const target = host.getTarget()!
+      const evaluate = vi.spyOn(host.engine, 'evaluate')
+      const ask = vi.spyOn(target, 'requestPermission')
+      omp.connection.register(opened.sessionId, target)
+      const result = await omp.askPermission(
+        opened.sessionId,
+        {
+          toolCallId: 'managed',
+          title: 'bash',
+          kind: 'execute',
+          rawInput: { command: 'git status' },
+        },
+        sticky
+          ? OMP_ACP_OPTIONS.filter((o) => o.kind === 'allow_always' || o.kind === 'reject_always')
+          : OMP_ACP_OPTIONS,
+      )
+      expect(
+        omp.replies.filter((reply) => reply && typeof reply === 'object' && 'outcome' in reply),
+      ).toEqual([result])
+      expect(ask).toHaveBeenCalledTimes(1)
+      expect(evaluate).toHaveBeenCalledTimes(1)
+      expect(result.outcome).toEqual(
+        sticky ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: 'allow_once' },
+      )
+    } finally {
+      host.endTurn()
+      host.sessions.shutdown()
+      await host.sessions.flush()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('synthesizes 4 modes, hot-switches without restarts, gates permissions with PLUG-7, and drives Plan mode', async () => {
     const omp = connectOmp()
     await omp.connection.initialize('0.1.0')
@@ -750,6 +805,18 @@ describe('AcpConnection OMP managed permission modes and elicitations', () => {
     expect(confirmRes).toEqual({ action: 'accept', content: { value: true } })
 
     await omp.connection.close()
+  })
+
+  it('restores native reporting when OMP opens in native full access', async () => {
+    const omp = connectOmp({ nativeFullMode: true, initialMode: OMP_FULL_ACCESS_MODE })
+    await omp.connection.initialize('1')
+    const opened = await omp.connection.newSession('/repo', {
+      approvalManaged: true,
+      fullAccess: true,
+    })
+    expect(omp.setModes).toEqual([{ sessionId: opened.sessionId, modeId: OMP_DEFAULT_MODE }])
+    expect(opened.config.find((o) => o.id === OMP_MODE_OPTION)?.value).toBe(OMP_FULL_ACCESS_MODE)
+    omp.connection.close()
   })
 
   it('defers to upstream mode choices when a future OMP release exposes Full access natively', async () => {

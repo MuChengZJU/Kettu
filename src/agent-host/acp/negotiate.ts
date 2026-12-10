@@ -351,6 +351,10 @@ export class DualAcpConnection implements AgentConnection {
     return this.delegate?.allowsKettuTools
   }
 
+  fullAccessRedlineCoverage(sessionId: string) {
+    return this.delegate?.fullAccessRedlineCoverage?.(sessionId) ?? 'uncovered'
+  }
+
   get offersFullAccess(): (() => boolean) | undefined {
     const fn = this.delegate?.offersFullAccess
     return fn ? () => fn.call(this.delegate) : undefined

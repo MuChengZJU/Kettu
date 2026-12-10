@@ -33,6 +33,7 @@ export interface ApprovalAuditEvent {
   readonly origin: SessionOrigin
   readonly harness: HarnessId
   readonly agentId: AgentId
+  readonly fullAccessRedlineCoverage?: import('@shared/agents').FullAccessRedlineCoverage
   readonly mode: string | null
   readonly toolName: string
   readonly effectKind: ApprovalEffectKind
@@ -229,6 +230,9 @@ export class ApprovalAuditLog {
       harness: input.harness,
       agentId: input.agentId,
       mode: sanitizeNullableField(input.mode),
+      ...(input.fullAccessRedlineCoverage
+        ? { fullAccessRedlineCoverage: input.fullAccessRedlineCoverage }
+        : {}),
       toolName: sanitizeField(input.toolName),
       effectKind: input.effectKind,
       mcpServer: sanitizeNullableField(input.mcpServer),

@@ -2,6 +2,13 @@
 // session is one SDK query with streaming input, and so one Claude Code process, spawned through
 // the host so that it is recorded and stopped as the agent's own.
 
+import {
+  buildApprovalFacts,
+  extractToolInputSignals,
+  type ApprovalEffectKind,
+} from '../approval/facts'
+import type { Platform } from '@shared/platform'
+import { nativeApprovalMode } from '@shared/permission-modes'
 import type { ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -867,6 +874,12 @@ export class ClaudeConnection implements AgentConnection {
 
   // Sessions.
 
+  fullAccessRedlineCoverage(sessionId: string) {
+    return this.sessions.get(sessionId)?.options.approvalManaged
+      ? ('reported-only' as const)
+      : ('uncovered' as const)
+  }
+
   async newSession(cwd: string, options: SessionOptions = {}): Promise<OpenedSession> {
     const sessionId = randomUUID()
     const session = await this.open(sessionId, cwd, options, { resume: false })
@@ -1441,11 +1454,15 @@ export class ClaudeConnection implements AgentConnection {
       // A question from a page gets no tool at all: it cannot read, change or run anything.
       tools: bare ? [] : { type: 'preset', preset: 'claude_code' },
       ...(bare ? { strictMcpConfig: true } : {}),
-      ...(allowedTools.length > 0 && !bare ? { allowedTools } : {}),
+      ...(!options.approvalManaged && allowedTools.length > 0 && !bare ? { allowedTools } : {}),
       // Kettu keeps a session in its folder: the panels, the diffs and the permission scope follow
       // that folder, and a worktree is Kettu's to make.
       ...(bare ? {} : { disallowedTools: [...WORKTREE_TOOLS] }),
-      permissionMode: mode,
+      permissionMode: nativeApprovalMode(
+        'claude-code',
+        mode,
+        options.approvalManaged,
+      ) as PermissionMode,
       allowDangerouslySkipPermissions: allowBypass,
       canUseTool: (name, toolInput, permission) =>
         this.canUseTool(session, name, toolInput, permission),
@@ -1730,7 +1747,15 @@ export class ClaudeConnection implements AgentConnection {
           this.children.set(system.task_id, session.id)
         }
       } else if (system.subtype === 'status' && typeof system.permissionMode === 'string') {
-        this.setChoice(session, 'mode', system.permissionMode)
+        if (
+          session.choices.mode === system.permissionMode ||
+          nativeApprovalMode(
+            'claude-code',
+            session.choices.mode,
+            session.options.approvalManaged,
+          ) !== system.permissionMode
+        )
+          this.setChoice(session, 'mode', system.permissionMode)
       } else if (system.subtype === 'elicitation_complete') {
         this.pageDone(message as ElicitationCompleteMessage)
       }
@@ -2502,7 +2527,13 @@ export class ClaudeConnection implements AgentConnection {
     switch (optionId) {
       case OPTION_IDS.mode:
         if (typeof value !== 'string' || !session.modes.includes(value as PermissionMode)) break
-        await query.setPermissionMode(value as PermissionMode)
+        await query.setPermissionMode(
+          nativeApprovalMode(
+            'claude-code',
+            value,
+            session.options.approvalManaged,
+          ) as PermissionMode,
+        )
         this.setChoice(session, 'mode', value)
         return
       case OPTION_IDS.model: {
@@ -2680,6 +2711,8 @@ export class ClaudeConnection implements AgentConnection {
     // 会话已切到完全访问时，对运行中回合或已启动原生子代理仍发来的普通工具审批自动放行；
     // 提问（AskUserQuestion）与退出计划审批（ExitPlanMode）始终保留给用户确认。
     if (
+      !session.options.approvalManaged &&
+      !target.isApprovalEnabled?.() &&
       session.choices.mode === 'bypassPermissions' &&
       toolName !== 'AskUserQuestion' &&
       toolName !== 'ExitPlanMode'
@@ -2758,6 +2791,50 @@ export class ClaudeConnection implements AgentConnection {
       targetId,
     )
     const mcpOrigin = mcpCallOf(toolName)
+    const approvalFacts =
+      !plan && (session.options.approvalManaged || target.isApprovalEnabled?.())
+        ? await (async () => {
+            const meta = target.approvalMeta?.()
+            const effectKind: ApprovalEffectKind = toolName.startsWith('mcp__')
+              ? 'mcp'
+              : toolName === 'Read' || toolName === 'NotebookRead'
+                ? 'read'
+                : toolName === 'Grep' ||
+                    toolName === 'Glob' ||
+                    toolName === 'LS' ||
+                    toolName === 'WebSearch'
+                  ? 'search'
+                  : toolName === 'Edit' ||
+                      toolName === 'MultiEdit' ||
+                      toolName === 'Write' ||
+                      toolName === 'NotebookEdit'
+                    ? 'write'
+                    : toolName === 'Bash' || toolName === 'PowerShell'
+                      ? 'execute'
+                      : toolName === 'WebFetch'
+                        ? 'fetch'
+                        : 'other'
+            const signals = extractToolInputSignals(toolName, effectKind, input)
+            const knownMcpServers = session.options.mcpServers?.map((s) => s.name)
+            return buildApprovalFacts({
+              harness: 'claude-code',
+              agentId: meta?.agentId ?? 'claude-code',
+              sessionId: targetId,
+              rootSessionId: meta?.rootSessionId ?? session.id,
+              origin: meta?.origin ?? 'user',
+              isSubagent: targetId !== session.id || meta?.origin === 'subagent',
+              toolCallId: permission.toolUseID,
+              rawToolName: toolName,
+              effectKind,
+              cwd: meta?.cwd ?? session.cwd ?? null,
+              platform: process.platform as Platform,
+              ...(toolName === 'PowerShell' ? { shell: 'powershell' as const } : {}),
+              rawArgs: input,
+              ...(knownMcpServers && knownMcpServers.length > 0 ? { knownMcpServers } : {}),
+              ...signals,
+            })
+          })()
+        : undefined
     let picked: { optionId: string; note?: string } | null
     try {
       const answer = optionAnswer(
@@ -2767,6 +2844,7 @@ export class ClaudeConnection implements AgentConnection {
             toolEntryId: `t:${permission.toolUseID}`,
             output,
             options,
+            ...(approvalFacts ? { facts: approvalFacts } : {}),
             ...(plan ? { plan: typeof input.plan === 'string' ? input.plan : '' } : {}),
             ...(toolName === 'PowerShell' ? { shell: 'powershell' as const } : {}),
             ...(mcpOrigin && mcpOrigin.direct

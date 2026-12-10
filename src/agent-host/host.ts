@@ -3094,8 +3094,8 @@ export class AgentHost {
             log('warn', `Failed to settle Bot work permission ${requestId}: ${String(error)}`)
           })
       },
-      botWorkRequestAnswered: (mainSessionId, requestId, answer, device) =>
-        this.bots.answerEscalatedWorkRequest(mainSessionId, requestId, answer, device),
+      botWorkRequestAnswered: (mainSessionId, requestId, answer, device, actor) =>
+        this.bots.answerEscalatedWorkRequest(mainSessionId, requestId, answer, device, actor),
       showingPorts: (sessionId) => this.bots?.showingPortsForMainSession(sessionId) ?? [],
       onUserPrompt: (sessionId) => this.bots?.onMainUserMessage(sessionId),
       task: taskHooks,
@@ -3390,8 +3390,8 @@ export class AgentHost {
           this.sessions.addBotWorkRequestEntry(mainSessionId, entry),
         settleBotWorkRequestEntry: (mainSessionId, requestId, result) =>
           this.sessions.settleBotWorkRequestEntry(mainSessionId, requestId, result),
-        respondWorkPermission: (workSessionId, requestId, answer, device) =>
-          this.sessions.respondFromBot(workSessionId, requestId, answer, device),
+        respondWorkPermission: (workSessionId, requestId, answer, device, actor) =>
+          this.sessions.respondFromBot(workSessionId, requestId, answer, device, actor),
         pendingWorkPermissions: (workSessionId) =>
           this.sessions.pendingWorkPermissions(workSessionId),
         countBotWorkSessions: (botId) => this.sessions.countBotWorkSessions(botId),
@@ -4528,6 +4528,7 @@ export class AgentHost {
       this.approvalEngine.updateSettings(next.approval)
     }
     this.settings = next
+    if (next.approval !== previous.approval) this.sessions.refreshApprovalCoverage()
     if (this.localHostName() !== previousHostName) {
       this.bots.hostNameChanged()
     }
@@ -8786,7 +8787,7 @@ export class AgentHost {
       'sessions.toolMarkRead': ({ sessionId }) =>
         sessions.markReadFromTool(sessionId, { allowBotMain: false }),
       'sessions.toolRespondPermission': async (
-        { sessionId, requestId, optionId, note, answers, values },
+        { sessionId, requestId, optionId, note, answers, values, actor },
         { device },
       ) => ({
         permissionResult: await sessions.respondFromBot(
@@ -8798,6 +8799,7 @@ export class AgentHost {
               ? { values }
               : { optionId: optionId!, ...(note === undefined ? {} : { note }) },
           fromDevice(device),
+          actor,
         ),
       }),
       'sessions.copyBotWork': async ({ sessionId }) => ({

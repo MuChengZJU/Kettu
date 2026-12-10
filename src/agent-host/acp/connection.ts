@@ -7,6 +7,7 @@
 // response's `usage`, and `session/fork` with its fork point in `_meta`); nothing else
 // unstable is advertised or called.
 
+import { nativeApprovalMode } from '@shared/permission-modes'
 import os from 'node:os'
 import { Readable, Writable } from 'node:stream'
 import {
@@ -632,6 +633,7 @@ interface AgyAccess {
 
 /** Grok 会话的托管权限模式状态（按 sessionId 隔离）。 */
 interface GrokAccess {
+  approvalManaged?: boolean
   /** 当前生效的托管权限模式。 */
   mode: GrokMode
   /** 进入 Plan 模式前所处的权限模式，供模型主动退出 Plan 模式时还原。 */
@@ -646,6 +648,7 @@ interface GrokAccess {
 
 /** Per-session Kettu-managed permission and plan state for OMP (`omp acp`). */
 interface OmpAccess {
+  approvalManaged?: boolean
   mode: OmpMode
   beforePlan: OmpBuildMode
   switchingTo: OmpMode | null
@@ -2834,10 +2837,15 @@ export class AcpConnection implements AgentConnection {
     return { additionalDirectories: [...options.additionalDirectories] }
   }
 
+  fullAccessRedlineCoverage(sessionId: string) {
+    return this.agyAccess.get(sessionId)?.options.approvalManaged ||
+      this.ompAccess.get(sessionId)?.approvalManaged || this.grokAccess.get(sessionId)?.approvalManaged ? 'reported-only' as const : 'uncovered' as const
+  }
+
   async newSession(cwd: string, options: SessionOptions = {}): Promise<OpenedSession> {
     const started = this.meta(options)
     const grokMeta =
-      this.grok && options.fullAccess === true && !options.hidden
+      this.grok && nativeApprovalMode('grok', GROK_FULL_ACCESS_MODE, options.approvalManaged) === GROK_FULL_ACCESS_MODE && options.fullAccess === true && !options.hidden
         ? { [GROK_DEFAULT_YOLO_META]: true }
         : undefined
     const meta = this.mergeMeta(
@@ -2848,7 +2856,7 @@ export class AcpConnection implements AgentConnection {
       grokMeta,
     )
     const open = (flagged: boolean) => {
-      const sent = flagged ? { ...meta, [SESSION_FLAG_META]: true } : meta
+      const sent = flagged && nativeApprovalMode('antigravity', FULL_ACCESS, options.approvalManaged) === FULL_ACCESS ? { ...meta, [SESSION_FLAG_META]: true } : meta
       return this.call(() =>
         this.connection.agent.request(methods.agent.session.new, {
           cwd,
@@ -2904,7 +2912,7 @@ export class AcpConnection implements AgentConnection {
     options: SessionOptions = {},
   ): Promise<SessionSetup> {
     const grokMeta =
-      this.grok && options.fullAccess === true && !options.hidden
+      this.grok && nativeApprovalMode('grok', GROK_FULL_ACCESS_MODE, options.approvalManaged) === GROK_FULL_ACCESS_MODE && options.fullAccess === true && !options.hidden
         ? { [GROK_DEFAULT_YOLO_META]: true }
         : undefined
     const meta = this.mergeMeta(
@@ -2998,7 +3006,7 @@ export class AcpConnection implements AgentConnection {
     options: SessionOptions = {},
   ): Promise<SessionSetup> {
     const grokMeta =
-      this.grok && options.fullAccess === true && !options.hidden
+      this.grok && nativeApprovalMode('grok', GROK_FULL_ACCESS_MODE, options.approvalManaged) === GROK_FULL_ACCESS_MODE && options.fullAccess === true && !options.hidden
         ? { [GROK_DEFAULT_YOLO_META]: true }
         : undefined
     const meta = this.mergeMeta(
@@ -3007,7 +3015,7 @@ export class AcpConnection implements AgentConnection {
       grokMeta,
     )
     const open = (flagged: boolean) => {
-      const sent = flagged ? { ...meta, [SESSION_FLAG_META]: true } : meta
+      const sent = flagged && nativeApprovalMode('antigravity', FULL_ACCESS, options.approvalManaged) === FULL_ACCESS ? { ...meta, [SESSION_FLAG_META]: true } : meta
       return this.call(() =>
         this.connection.agent.request(methods.agent.session.resume, {
           sessionId,
@@ -3145,13 +3153,13 @@ export class AcpConnection implements AgentConnection {
       }
     }
     const grokMeta =
-      this.grok && options.fullAccess === true && !options.hidden
+      this.grok && nativeApprovalMode('grok', GROK_FULL_ACCESS_MODE, options.approvalManaged) === GROK_FULL_ACCESS_MODE && options.fullAccess === true && !options.hidden
         ? { [GROK_DEFAULT_YOLO_META]: true }
         : undefined
     const meta = this.mergeMeta(this.meta(options), agyStoreMeta, grokMeta)
     const forkMeta = point ? { ...meta, ...forkPointMeta(point) } : meta
     const open = (flagged: boolean) => {
-      const sent = flagged ? { ...(forkMeta ?? {}), [SESSION_FLAG_META]: true } : forkMeta
+      const sent = flagged && nativeApprovalMode('antigravity', FULL_ACCESS, options.approvalManaged) === FULL_ACCESS ? { ...(forkMeta ?? {}), [SESSION_FLAG_META]: true } : forkMeta
       return this.call(() =>
         this.connection.agent.request(methods.agent.session.fork, {
           sessionId,
@@ -4084,6 +4092,14 @@ export class AcpConnection implements AgentConnection {
       await this.setConfigOption(sessionId, OMP_MODE_OPTION, modeId)
       return
     }
+    if (this.grokAccess.get(sessionId)?.approvalManaged && isGrokMode(modeId) && modeId === GROK_FULL_ACCESS_MODE) {
+      await this.setConfigOption(sessionId, GROK_MODE_OPTION, modeId)
+      return
+    }
+    if (this.agyAccess.get(sessionId)?.options.approvalManaged && modeId === FULL_ACCESS) {
+      await this.setConfigOption(sessionId, MODE_OPTION, modeId)
+      return
+    }
     await this.requestSetMode(sessionId, modeId)
   }
 
@@ -4300,7 +4316,7 @@ export class AcpConnection implements AgentConnection {
   /** 向 Grok 发送按会话隔离的权限模式扩展通知。 */
   private async notifyGrokPermissionMode(sessionId: string, mode: GrokMode): Promise<void> {
     await this.call(() =>
-      this.connection.agent.notify(GROK_YOLO_NOTIFY_METHOD, grokYoloNotification(sessionId, mode)),
+      this.connection.agent.notify(GROK_YOLO_NOTIFY_METHOD, grokYoloNotification(sessionId, nativeApprovalMode('grok', mode, this.grokAccess.get(sessionId)?.approvalManaged) as GrokMode)),
     )
   }
 
@@ -4311,7 +4327,7 @@ export class AcpConnection implements AgentConnection {
     options: SessionOptions,
   ): Promise<ConfigOption[]> {
     if (!this.grok) return config
-    if (hasNativeGrokFullMode(config)) {
+    if (hasNativeGrokFullMode(config) && !options.approvalManaged) {
       this.grokAccess.set(sessionId, {
         mode: GROK_DEFAULT_MODE,
         beforePlan: GROK_DEFAULT_MODE,
@@ -4321,10 +4337,13 @@ export class AcpConnection implements AgentConnection {
       })
       return config
     }
+    if (options.approvalManaged && currentMode(config) === GROK_FULL_ACCESS_MODE)
+      await this.requestSetMode(sessionId, GROK_DEFAULT_MODE)
     const initialMode: GrokMode =
       options.fullAccess === true && !options.hidden ? GROK_FULL_ACCESS_MODE : GROK_DEFAULT_MODE
     const shown = withGrokMode(config, initialMode)
     this.grokAccess.set(sessionId, {
+      approvalManaged: options.approvalManaged,
       mode: initialMode,
       beforePlan: initialMode,
       switchingTo: null,
@@ -4420,7 +4439,7 @@ export class AcpConnection implements AgentConnection {
     if (!this.omp) return config
     const supportsPlan = supportsOmpPlanMode(config)
     const grants = new OmpSessionGrants(this.hooks.platform)
-    if (hasNativeOmpFullMode(config)) {
+    if (hasNativeOmpFullMode(config) && nativeApprovalMode('omp', OMP_FULL_ACCESS_MODE, options.approvalManaged) === OMP_FULL_ACCESS_MODE) {
       this.ompAccess.set(sessionId, {
         mode: OMP_DEFAULT_MODE,
         beforePlan: OMP_AUTO_MODE,
@@ -4436,6 +4455,8 @@ export class AcpConnection implements AgentConnection {
       return config
     }
     const upstreamMode = currentMode(config)
+    if (options.approvalManaged && upstreamMode === OMP_FULL_ACCESS_MODE)
+      await this.requestSetMode(sessionId, OMP_DEFAULT_MODE)
     const initialMode: OmpMode =
       options.fullAccess === true && !options.hidden
         ? OMP_FULL_ACCESS_MODE
@@ -4451,6 +4472,7 @@ export class AcpConnection implements AgentConnection {
     const beforePlan: OmpBuildMode =
       initialMode === OMP_DEFAULT_MODE ? OMP_DEFAULT_MODE : OMP_AUTO_MODE
     this.ompAccess.set(sessionId, {
+      approvalManaged: options.approvalManaged,
       mode: initialMode,
       beforePlan,
       switchingTo: null,
@@ -4899,7 +4921,7 @@ export class AcpConnection implements AgentConnection {
     const meta = this.mergeMeta(
       this.meta(access.options),
       await this.agySessionArgsMeta(sessionId, true),
-      full ? { [SESSION_FLAG_META]: true } : undefined,
+      full && nativeApprovalMode('antigravity', FULL_ACCESS, access.options.approvalManaged) === FULL_ACCESS ? { [SESSION_FLAG_META]: true } : undefined,
     )
     const beforeRawMode = access.rawMode
     this.agyCleanResumes.add(sessionId)

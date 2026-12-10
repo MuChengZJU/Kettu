@@ -1,3 +1,4 @@
+import { isFullAccessMode } from '@shared/agents'
 import type { WorkflowPermissionMode } from '@shared/permission-modes'
 // L1 deterministic approval rule engine with strict priority pipeline and hot-reloadable policy version.
 
@@ -39,6 +40,7 @@ export interface AdapterCandidate {
 }
 
 export interface EffectiveCeiling {
+  readonly fullAccessRedlineCoverage?: import('@shared/agents').FullAccessRedlineCoverage
   readonly mode: string | null
   /** Explicit mode on the owning Routine, before ancestor ceilings are intersected. */
   readonly routinePermissionMode?: WorkflowPermissionMode
@@ -1737,6 +1739,19 @@ export class RuleEngine {
       }
     }
 
+    if (
+      redline &&
+      (ctx.ceiling.fullAccessRedlineCoverage || isFullAccessMode(ctx.ceiling.mode ?? undefined))
+    ) {
+      return {
+        kind: 'hard_deny',
+        ruleId: 'mode:full_access_redline',
+        redlineCode: redline.code,
+        detail: redline.detail,
+        policyVersion,
+      }
+    }
+
     // Stage 2: L3 Hard Redlines -> manualOnce seal
     if (redline) {
       return {
@@ -2211,6 +2226,20 @@ export class RuleEngine {
         kind: 'force_manual_override',
         ruleId: 'rules:mixed_effect',
         detail: 'Uncovered command and file effects',
+        policyVersion,
+      }
+    }
+    if (
+      isFullAccessMode(ceilingMode ?? undefined) &&
+      facts.completeness === 'complete' &&
+      !facts.extraCapabilities?.length &&
+      facts.effectKind !== 'other' &&
+      ctx.allowOnceOptionId
+    ) {
+      return {
+        kind: 'l1_allow',
+        ruleId: 'mode:full_access',
+        summaryNote: 'Full access',
         policyVersion,
       }
     }

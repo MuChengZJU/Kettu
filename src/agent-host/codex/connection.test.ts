@@ -5,6 +5,7 @@
 import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { createSessionGate } from '../approval/session-gate-fixture'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentAccount } from '@shared/agent-host'
 import type { MarketServer } from '@shared/marketplace'
@@ -1572,6 +1573,71 @@ describe('approvals', () => {
     })
     expect(await answer).toEqual({ permissions, scope: 'turn' })
     expect(t.entry('t:perm-1')).toMatchObject({ toolKind: 'other' })
+  })
+
+  it('keeps native reporting in managed full access and records the actual wire decision', async () => {
+    const { server, connection } = await connect()
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-managed-codex-'))
+    const host = createSessionGate(dir)
+    host.engine.updateSettings({
+      ...host.engine.getSettings(),
+      managedHarnesses: ['codex'],
+    })
+    try {
+      await host.sessions.load()
+      const { id } = await host.sessions.create({
+        agentId: 'codex',
+        projectPath: dir,
+        prompt: [{ type: 'text', text: 'inspect' }],
+      })
+      await vi.waitFor(() => expect(host.getTarget()).toBeTruthy())
+      await connection.newSession(dir, { approvalManaged: true })
+      const target = host.getTarget()!
+      const live = host.sessions['live'].get(id)!
+      live.record.acpSessionId = 'thread-1'
+      host.sessions['attach'](live, connection)
+      const config = await connection.setConfigOption('thread-1', 'mode', 'agent-full-access')
+      target.apply({ patches: [{ op: 'session.update', changes: { config } }], effects: [] })
+      const evaluate = vi.spyOn(host.engine, 'evaluate')
+      expect(server.sent('thread/settings/update').at(-1)).toMatchObject({
+        approvalPolicy: 'untrusted',
+        approvalsReviewer: 'user',
+        sandboxPolicy: { type: 'readOnly' },
+      })
+      for (const [command, decision] of [
+        ['git push --force origin main', 'decline'],
+        ['git status', 'accept'],
+      ]) {
+        const req = server.request('item/commandExecution/requestApproval', {
+          threadId: 'thread-1',
+          turnId: 'turn-1',
+          itemId: decision,
+          command,
+          cwd: '/project',
+          availableDecisions: ['accept', 'decline'],
+        })
+        expect(await req.answer).toEqual({ decision })
+      }
+      expect(evaluate).toHaveBeenCalledTimes(2)
+      expect(
+        (await host.sessions.snapshot(id)).session.config.find((o) => o.id === 'mode')?.value,
+      ).toBe('agent-full-access')
+      expect((await host.sessions.snapshot(id)).session.fullAccessRedlineCoverage).toBe(
+        'reported-only',
+      )
+      expect(await host.audit.readRecent(5)).toContainEqual(
+        expect.objectContaining({
+          fullAccessRedlineCoverage: 'reported-only',
+          stage: 'auto_denied',
+          redlineCode: 'DESTRUCTIVE_GIT_OR_FORCE_PUSH',
+        }),
+      )
+    } finally {
+      host.endTurn()
+      host.sessions.shutdown()
+      await host.sessions.flush()
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('syncs mode via thread/settings/update and auto-approves mid-turn tool approvals after switching from read-only to agent-full-access', async () => {

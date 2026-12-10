@@ -170,6 +170,8 @@ export interface SessionProviderView {
 }
 
 export interface SessionView {
+  /** Extent of redline enforcement at the current full-access selection. */
+  fullAccessRedlineCoverage?: import('./agents').FullAccessRedlineCoverage | null
   id: string // Kettu id; ACP ids are only unique per agent
   agentId: AgentId
   projectPath: string // canonical absolute path

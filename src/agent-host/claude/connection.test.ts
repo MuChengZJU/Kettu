@@ -5798,6 +5798,19 @@ describe('the connection', () => {
     expect(sdk.last.options.systemPrompt).toEqual({ type: 'preset', preset: 'claude_code' })
   })
 
+  it('keeps the managed Claude SDK permission callback enabled in full access', async () => {
+    const { sdk, connection } = await setup({ IS_SANDBOX: '1' })
+    sdk.settings = { permissions: { defaultMode: 'bypassPermissions' } }
+    const opened = await connection.newSession('/repo', { approvalManaged: true })
+    expect(sdk.last.options.permissionMode).toBe('default')
+    await connection.setConfigOption(opened.sessionId, 'mode', 'plan')
+    const config = await connection.setConfigOption(opened.sessionId, 'mode', 'bypassPermissions')
+    expect(config.find((o) => o.id === 'mode')?.value).toBe('bypassPermissions')
+    expect(
+      sdk.last.calls.filter((call) => call.method === 'setPermissionMode').at(-1)?.args,
+    ).toEqual(['default'])
+  })
+
   it('offers bypassPermissions as root only when IS_SANDBOX=1 is present in the session env', async () => {
     const originalGetuid = process.getuid
     const originalSandbox = process.env.IS_SANDBOX

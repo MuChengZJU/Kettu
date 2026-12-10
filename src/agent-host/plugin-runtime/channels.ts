@@ -43,7 +43,7 @@ export interface PluginChannelsDeps {
    * Answers a request that waits for the user, with one of its options, by the way the user's
    * own click does; throws when the request no longer waits or is not a plain permission request.
    */
-  relay(sessionId: string, requestId: string, optionId: string, relay: PermissionRelay): void
+  relay(sessionId: string, requestId: string, optionId: string, relay: PermissionRelay): void | Promise<void>
   /** A plugin's title for the thread's lines; null when it is not installed. */
   title(pluginId: string): string | null
   /** What a kind is called when the notice's own words are not for the plugin to read. */
@@ -118,7 +118,7 @@ export class PluginChannels {
     request: string,
     decision: PluginRelayDecision,
     from: string | null,
-  ): void {
+  ): void | Promise<void> {
     const told = this.told.get(pluginId)?.get(request)
     const sent = this.deps
       .routes()
@@ -130,11 +130,14 @@ export class PluginChannels {
       )
     }
     const plugin = this.deps.title(pluginId) ?? pluginId
-    this.deps.relay(told.sessionId, request, decision === 'allow_once' ? told.allow : told.deny, {
+    const result = this.deps.relay(told.sessionId, request, decision === 'allow_once' ? told.allow : told.deny, {
       pluginId,
       plugin,
       // Naming the plugin as the place of the answer says nothing the line does not already.
       from: from?.toLowerCase() === plugin.toLowerCase() ? null : from,
+    })
+    if (result) return result.then(() => {
+      this.told.get(pluginId)?.delete(request)
     })
     this.told.get(pluginId)?.delete(request)
   }
@@ -178,12 +181,13 @@ export function relayCall(channels: Pick<PluginChannels, 'answer'>): PluginApiCa
       ) {
         throw new Error(`from must be text of 1 to ${PLUGIN_CHANNEL_LIMITS.from} characters`)
       }
-      channels.answer(
+      const result = channels.answer(
         pluginId,
         request,
         decision as PluginRelayDecision,
         typeof from === 'string' ? from.trim() : null,
       )
+      if (result) return result.then(() => ({ request, decision }))
       return { request, decision }
     },
   }

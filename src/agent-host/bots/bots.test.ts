@@ -9556,6 +9556,7 @@ describe('Bot 半失效任务自愈、中断恢复、原会话丢失与重试状
       hostId: 'host-mac',
       sessionId: 'work-remote-perm',
       requestId: 'perm-remote-1',
+      actor: 'user',
       answer: { optionId: 'allow-once' },
     })
   })

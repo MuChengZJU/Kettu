@@ -24,6 +24,24 @@ export const KETTU_ALLOW_SESSION_OPTION_ID = '__kettu_allow_session__'
 /** Kettu-synthesized option id for Bot-scoped persistent MCP tool authorization ("Always allow for this Bot"). */
 export const KETTU_ALLOW_BOT_MCP_OPTION_ID = '__kettu_allow_bot_mcp__'
 
+/** Native mode used to keep permission requests visible under a managed full-access selection. */
+export function nativeApprovalMode(harness: HarnessId, mode: string, managed?: boolean): string {
+  if (!managed || !isFullAccessMode(mode)) return mode
+  switch (harness) {
+    case 'codex':
+      return 'read-only'
+    case 'deepseek':
+      return 'read-only'
+    case 'grok':
+    case 'antigravity':
+    case 'claude-code':
+    case 'omp':
+      return 'default'
+    default:
+      return mode
+  }
+}
+
 /** Cross-harness workflow permission tiers ordered narrow to wide (matching ModeRank 1..4). */
 export const WORKFLOW_PERMISSION_MODES = ['ask', 'accept-edits', 'auto', 'full-access'] as const
 export type WorkflowPermissionMode = (typeof WORKFLOW_PERMISSION_MODES)[number]

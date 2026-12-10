@@ -454,6 +454,12 @@ export class PiConnection implements AgentConnection {
   }
 
   /** Kettu manages Pi's Full access mode via its extension gate whenever Pi >= 1.0.0. */
+  fullAccessRedlineCoverage(sessionId: string) {
+    const session = this.sessions.get(sessionId)
+    return session?.proc && !session.proc.stopping && session.permissionNonce && session.options.approvalManaged
+      ? 'tool-gate' as const : 'uncovered' as const
+  }
+
   offersFullAccess(): boolean {
     return this.extension !== null
   }
@@ -1167,7 +1173,7 @@ export class PiConnection implements AgentConnection {
     const command = (await this.context.currentCli?.(this.cli)) ?? this.cli
     const args = [...spec.args, '--no-themes']
     const extra: Record<string, string> = {}
-    if (session.options.enforcePermissions) {
+    if (session.options.enforcePermissions || (session.options.approvalManaged && !session.hidden)) {
       if (!this.extension || !this.since(EXTENSION_SINCE)) {
         throw new AgentRequestError(
           'agent_error',
@@ -2111,9 +2117,11 @@ export class PiConnection implements AgentConnection {
       proc.rpc.answer(request.id, { confirmed: false })
       return
     }
-    const managed = session.options.approvalManaged === true || target.isApprovalEnabled?.() === true
+    const managed = session.options.approvalManaged === true || target.isApprovalEnabled?.() === true || target.isApprovalManaged?.() === true
+    const current = managed ? target.approvalSettlementGuard?.() : undefined
     const initialMode = session.mode
-    if (!managed && initialMode === 'full-access') {
+    if (!managed && (initialMode === 'full-access' || (!payload.parentToolCallId &&
+      piAutoAllowTools(session.options.mcpServers ?? []).includes(payload.toolName)))) {
       proc.rpc.answer(request.id, { confirmed: true })
       return
     }
@@ -2223,7 +2231,10 @@ export class PiConnection implements AgentConnection {
           nativePlanForbidden: initialMode === 'plan' && permission.toolKind !== 'read' && permission.toolKind !== 'search',
         }) : undefined
         if (session.mode !== initialMode || abort.signal.aborted || session.proc !== proc) {
-          proc.rpc.answer(request.id, { cancelled: true })
+          if (!dialogEntry.answered) {
+            dialogEntry.answered = true
+            proc.rpc.answer(request.id, { cancelled: true })
+          }
           return
         }
         pendingGate = { payload, details: permission, abort, managed, autoAllowed: false }
@@ -2264,7 +2275,7 @@ export class PiConnection implements AgentConnection {
       }
       return
     }
-    if (withdrawn && abort.signal.aborted) {
+    if (((withdrawn || managed) && abort.signal.aborted) || (managed && (answer === 'cancelled' || current?.() === false || this.targets.get(session.id) !== target))) {
       if (!dialogEntry.answered) {
         dialogEntry.answered = true
         proc.rpc.answer(request.id, { cancelled: true })
