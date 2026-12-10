@@ -144,4 +144,4 @@ pnpm exec vitest run src/agent-host/bots/bot-mcp-grants.test.ts src/main/bot-rem
 
 ## 结论
 
-门槛、构建、打包、四组回归全部达成，远端 `diy-v0.1.61` 为 `1a12c825f`。具备进入阶段 4。
+门槛、构建、打包、四组回归全部达成，且均落在 `1a12c825f` 这一提交上；该提交已推送为远端 `diy-v0.1.61`。本日志作为推送后的补提交跟进在同一分支，除本文件外不改动任何内容，已组装的 `release-0.1.61-diy` 与 `1a12c825f` 一一对应。具备进入阶段 4。
