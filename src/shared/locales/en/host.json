@@ -808,7 +808,10 @@
     "allowSessionMode": "Switch this session to {{mode}}",
     "allowSessionDescription": "Allow tool requests for the rest of this session",
     "allowBotMcp": "Always allow for this Bot",
-    "allowBotMcpDescription": "Always allow MCP tool {{server}} · {{tool}} for this Bot across sessions"
+    "allowBotMcpDescription": "Always allow MCP tool {{server}} · {{tool}} for this Bot across sessions",
+    "allowPersistMcp": "Always trust MCP: {{target}}",
+    "allowPersistCommand": "Always allow: {{target}}",
+    "allowPersistDescription": "Save to Kettu approval allowlist across sessions, harnesses, and restarts"
   },
   "content": {
     "audioTooLarge": "Audio, {{size}}, too large to show",

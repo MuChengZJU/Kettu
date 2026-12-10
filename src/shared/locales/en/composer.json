@@ -514,7 +514,11 @@
     "thisComputer": "This computer",
     "thisComputer_mac": "This Mac",
     "unknownHost": "Another host",
-    "noProject": "No project"
+    "noProject": "No project",
+    "unupgradedNode": "Node not upgraded (unmanaged)",
+    "unupgradedNodeHint": "This remote node has not upgraded to the unified approval interceptor and runs legacy native permission logic.",
+    "fullModeTag": "Full mode active",
+    "fullModeHint": "This session is running in Full access mode; some actions may bypass standard approval prompts."
   },
   "comments": {
     "label": "Comments sent with your message",

@@ -800,7 +800,10 @@
     "allowSessionMode": "将本会话切换为{{mode}}模式",
     "allowSessionDescription": "本会话中后续工具请求不再询问",
     "allowBotMcp": "对此 Bot 始终允许",
-    "allowBotMcpDescription": "在本 Bot 的所有会话中始终允许使用 MCP 工具 {{server}} · {{tool}}"
+    "allowBotMcpDescription": "在本 Bot 的所有会话中始终允许使用 MCP 工具 {{server}} · {{tool}}",
+    "allowPersistMcp": "永久信任 MCP：{{target}}",
+    "allowPersistCommand": "永久允许：{{target}}",
+    "allowPersistDescription": "写入 Kettu 审批白名单，跨会话、跨引擎与重启后持续生效"
   },
   "content": {
     "audioTooLarge": "音频，{{size}}，太大，无法显示",
