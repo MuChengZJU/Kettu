@@ -34,6 +34,54 @@ const STANDARD_OPTIONS: PermissionOption[] = [
 ]
 
 describe('ApprovalEngine', () => {
+  it.each([
+    ['routine', false, 'full-access', 'routine:full_access_redline'],
+    ['routine', false, 'read-only', 'routine:full_access_redline'],
+    ['user', true, 'plan', 'pi:native_plan'],
+  ] as const)(
+    'denies a redline for %s (Plan prohibition %s, effective ceiling %s)',
+    async (origin, nativePlanForbidden, mode, ruleId) => {
+      const cwd = await makeTempDir()
+      const audit = new ApprovalAuditLog({ dirPath: cwd })
+      const engine = new ApprovalEngine({ audit })
+      const facts = await buildApprovalFacts({
+        harness: 'pi',
+        agentId: 'pi',
+        sessionId: 's1',
+        toolCallId: 'tc1',
+        rawToolName: 'bash',
+        effectKind: 'execute',
+        origin,
+        cwd,
+        nativePlanForbidden,
+        commands: ['git push --force origin main'],
+      })
+      const result = await engine.evaluate({
+        requestId: 'r1',
+        hostId: 'local',
+        interactive: false,
+        headless: false,
+        facts,
+        options: STANDARD_OPTIONS,
+        ceiling: {
+          mode,
+          scopeActive: true,
+          withinScope: false,
+          ...(origin === 'routine' ? { routinePermissionMode: 'full-access' as const } : {}),
+        },
+        safeTemp: { cwd },
+      })
+      expect(result).toMatchObject({ kind: 'auto_deny', optionId: 'reject-once', ruleId })
+      expect(await audit.readRecent(10)).toEqual([
+        expect.objectContaining({
+          stage: 'auto_denied',
+          ruleId,
+          redlineCode: 'DESTRUCTIVE_GIT_OR_FORCE_PUSH',
+        }),
+      ])
+    },
+  )
+
   it('passes interactive requests straight through', async () => {
     const dir = await makeTempDir()
     const audit = new ApprovalAuditLog({ dirPath: dir })

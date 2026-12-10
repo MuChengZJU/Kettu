@@ -1,3 +1,4 @@
+import type { WorkflowPermissionMode } from '@shared/permission-modes'
 // L1 deterministic approval rule engine with strict priority pipeline and hot-reloadable policy version.
 
 import os from 'node:os'
@@ -39,6 +40,8 @@ export interface AdapterCandidate {
 
 export interface EffectiveCeiling {
   readonly mode: string | null
+  /** Explicit mode on the owning Routine, before ancestor ceilings are intersected. */
+  readonly routinePermissionMode?: WorkflowPermissionMode
   readonly scopeActive: boolean
   readonly withinScope: boolean
   readonly scopeBy?: 'routine' | 'task' | 'bot'
@@ -1714,6 +1717,26 @@ export class RuleEngine {
       }
     }
 
+    if (facts.harness === 'pi' && facts.nativePlanForbidden) {
+      return {
+        kind: 'hard_deny',
+        ruleId: 'pi:native_plan',
+        detail: 'Pi Plan permits only read and search tools',
+        redlineCode: redline?.code,
+        policyVersion,
+      }
+    }
+
+    if (redline && ctx.ceiling.routinePermissionMode === 'full-access') {
+      return {
+        kind: 'hard_deny',
+        ruleId: 'routine:full_access_redline',
+        detail: redline.detail,
+        redlineCode: redline.code,
+        policyVersion,
+      }
+    }
+
     // Stage 2: L3 Hard Redlines -> manualOnce seal
     if (redline) {
       return {
@@ -2191,7 +2214,7 @@ export class RuleEngine {
         policyVersion,
       }
     }
-    // Stage 6: Surviving Scoped / Adapter Candidate
+    // Stage 6: Surviving scope candidate
     if (ctx.ceiling.scopeActive && ctx.ceiling.withinScope && ctx.allowOnceOptionId) {
       return {
         kind: 'candidate_allow',
@@ -2199,22 +2222,6 @@ export class RuleEngine {
         by: ctx.ceiling.scopeBy ?? 'routine',
         optionId: ctx.allowOnceOptionId,
         summaryNote: '会话范围放行',
-        policyVersion,
-      }
-    }
-
-    if (ctx.adapterCandidate && ctx.adapterCandidate.optionId) {
-      return {
-        kind: 'candidate_allow',
-        ruleId: `adapter:${ctx.adapterCandidate.source}`,
-        by: 'policy',
-        optionId: ctx.adapterCandidate.optionId,
-        summaryNote:
-          ctx.adapterCandidate.source === 'agy_session_grant'
-            ? '会话授权'
-            : ctx.adapterCandidate.source === 'full_access'
-              ? 'Full 模式'
-              : '常规研发操作',
         policyVersion,
       }
     }

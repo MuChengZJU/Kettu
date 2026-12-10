@@ -7,7 +7,7 @@ import { DecisionCoordinator } from './decision-coordinator'
 import { classifierState } from './providers/sanitize'
 import type { ApprovalAnswerActor, ApprovalSettings, RedlineCode } from '@shared/approval'
 import { KETTU_ALLOW_PERSIST_OPTION_ID, KETTU_ALLOW_FINE_SESSION_OPTION_ID } from '@shared/approval'
-import { KETTU_ALLOW_SESSION_OPTION_ID } from '@shared/permission-modes'
+import { KETTU_ALLOW_BOT_MCP_OPTION_ID, KETTU_ALLOW_SESSION_OPTION_ID } from '@shared/permission-modes'
 import type { PermissionOption } from '@shared/thread'
 import { SESSION_ALLOW_OPTION_ID, type AgyAskRule } from '../acp/agy-auto-policy'
 import { redactSecrets, type ApprovalAuditLog } from './audit'
@@ -75,13 +75,14 @@ export function filterManualOnceOptions(options: readonly PermissionOption[]): P
       opt.kind !== 'allow_always' &&
       opt.id !== KETTU_ALLOW_SESSION_OPTION_ID &&
       opt.id !== KETTU_ALLOW_PERSIST_OPTION_ID &&
+      opt.id !== KETTU_ALLOW_BOT_MCP_OPTION_ID &&
       opt.id !== KETTU_ALLOW_FINE_SESSION_OPTION_ID &&
       opt.id !== SESSION_ALLOW_OPTION_ID,
   )
 }
 
 function pickAllowOnceOption(options: readonly PermissionOption[]): string | null {
-  return options.find((opt) => opt.kind === 'allow_once')?.id ?? null
+  return filterManualOnceOptions(options).find((opt) => opt.kind === 'allow_once')?.id ?? null
 }
 
 function pickRejectOnceOption(options: readonly PermissionOption[]): string | null {

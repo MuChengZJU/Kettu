@@ -43,6 +43,7 @@ export interface McpFact {
 }
 
 export interface ApprovalFacts {
+  readonly nativePlanForbidden?: boolean
   readonly factsVersion: 1
   readonly harness: HarnessId
   readonly agentId: AgentId
@@ -715,6 +716,7 @@ export interface BuildApprovalFactsInput {
   mcpOrigin?: { server: string; tool: string } | null
   mcpHints?: McpToolHints
   extraCapabilities?: readonly string[]
+  nativePlanForbidden?: boolean
   upstreamRisk?: 'safe' | 'risky' | 'destructive'
   completeness?: FactsCompleteness
 }
@@ -820,6 +822,7 @@ export async function buildApprovalFacts(input: BuildApprovalFactsInput): Promis
     ...(input.extraCapabilities && input.extraCapabilities.length > 0
       ? { extraCapabilities: [...input.extraCapabilities] }
       : {}),
+    ...(input.nativePlanForbidden ? { nativePlanForbidden: true } : {}),
     ...(input.upstreamRisk ? { upstreamRisk: input.upstreamRisk } : {}),
     completeness,
   }
